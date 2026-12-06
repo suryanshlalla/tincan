@@ -1,0 +1,14 @@
+node_modules/
+.agentline/
+*.log
+.env
+.env.*
+.DS_Store
+/dist/
+/build/
+# local-only context for Claude sessions (owner messages); never commit
+.context/
+
+# local-only notes and hooks
+CLAUDE.local.md
+.claude/settings.local.json

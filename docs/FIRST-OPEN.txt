@@ -1,0 +1,19 @@
+Opening Tincan the first time
+=============================
+
+Tincan is a beta and is not signed with an Apple developer certificate yet,
+so macOS stops it the first time. You only do this once.
+
+1. Drag Tincan into the Applications folder.
+2. Open Tincan. macOS says it can't check it. Click Done (not Move to Trash).
+3. Open System Settings > Privacy & Security. Scroll down.
+   Next to "Tincan was blocked", click Open Anyway, then confirm.
+
+If macOS only offers "Move to Trash" and no Open Anyway appears,
+open Terminal and run this once:
+
+   xattr -dr com.apple.quarantine /Applications/Tincan.app
+
+Then open Tincan normally.
+
+Tincan needs Claude Code installed and signed in on this Mac.

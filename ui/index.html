@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tincan</title>
+<style>
+:root {
+  --bg: #ffffff; --side: #f6f6f6; --line: #e5e5e5; --line-strong: #d4d4d4;
+  --text: #1d1d1f; --muted: #6e6e73; --faint: #a1a1a6;
+  --accent: #0a66d8; --accent-text: #ffffff;
+  --bubble: #ececee; --bubble-text: #1d1d1f;
+  --hover: rgba(0,0,0,.045); --selected: rgba(0,0,0,.08);
+  --field: #ffffff; --well: #f6f6f6;
+  --warn: #b25e00; --warn-bg: #fdf6ec; --warn-line: #f0d9b5;
+  --danger: #d70015; --online: #2e9d4f;
+  --shadow: 0 1px 2px rgba(0,0,0,.06), 0 12px 40px rgba(0,0,0,.14);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1e1e; --side: #252525; --line: #333333; --line-strong: #444444;
+    --text: #ececec; --muted: #9a9a9f; --faint: #6c6c70;
+    --accent: #3d8bfd; --bubble: #333335; --bubble-text: #ececec;
+    --hover: rgba(255,255,255,.05); --selected: rgba(255,255,255,.09);
+    --field: #2a2a2a; --well: #262626;
+    --warn: #f0b264; --warn-bg: #2c2418; --warn-line: #4d3c22;
+    --danger: #ff6961; --online: #4cc26f;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 12px 40px rgba(0,0,0,.5);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+body { -webkit-user-select: none; user-select: none; cursor: default; }
+.bubble, .card p, .code, .addr, textarea, input { -webkit-user-select: text; user-select: text; }
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: default; }
+textarea, input { font: inherit; color: var(--text); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.app { display: grid; grid-template-columns: 260px 1fr; height: 100vh; }
+
+/* sidebar */
+.side { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.side-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 12px 6px 16px; }
+.wordmark { font-weight: 600; font-size: 14px; }
+.icon-btn { width: 26px; height: 26px; border-radius: 6px; display: grid; place-items: center; color: var(--muted); }
+.icon-btn:hover { background: var(--hover); color: var(--text); }
+.me { padding: 0 16px 10px; color: var(--muted); font-size: 12px; }
+.contacts { flex: 1; overflow-y: auto; padding: 2px 8px; }
+.contact { width: 100%; display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; text-align: left; }
+.contact:hover { background: var(--hover); }
+.contact.sel { background: var(--selected); }
+.c-mid { flex: 1; min-width: 0; }
+.c-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.c-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.c-time { color: var(--faint); font-size: 11px; flex: none; }
+.c-prev { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.c-prev .need { color: var(--warn); font-weight: 600; }
+.side-foot { padding: 8px; border-top: 1px solid var(--line); display: flex; gap: 2px; }
+.side-foot button { flex: 1; padding: 6px 8px; border-radius: 6px; color: var(--muted); }
+.side-foot button:hover { background: var(--hover); color: var(--text); }
+
+.avatar { position: relative; width: 32px; height: 32px; border-radius: 50%; flex: none; display: grid; place-items: center;
+  font-weight: 600; font-size: 13px; }
+.avatar .dot { position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border-radius: 50%; background: var(--online); border: 2px solid var(--side); }
+
+/* conversation */
+.chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.chat-head { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); min-height: 54px; }
+.chat-head .who { flex: 1; min-width: 0; }
+.chat-head .who b { display: block; font-size: 13px; }
+.chat-head .who span { color: var(--muted); font-size: 12px; }
+.plain { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--field); font-size: 12px; }
+.plain:hover { background: var(--hover); }
+.plain.danger { color: var(--danger); }
+.banner { padding: 9px 16px; background: var(--warn-bg); color: var(--warn); border-bottom: 1px solid var(--warn-line); font-size: 12px; }
+.thread { flex: 1; overflow-y: auto; padding: 8px 20px 12px; display: flex; flex-direction: column; gap: 2px; }
+.divider { align-self: center; text-align: center; color: var(--faint); font-size: 11px; margin: 20px 0 6px; max-width: 80%; }
+.divider b { color: var(--muted); font-weight: 600; }
+.objective { align-self: center; text-align: center; color: var(--muted); font-size: 12px; max-width: 70%; margin-bottom: 8px; white-space: pre-wrap; }
+.row { display: flex; flex-direction: column; max-width: min(66%, 580px); }
+.row.right { align-self: flex-end; align-items: flex-end; }
+.row.left { align-self: flex-start; align-items: flex-start; }
+.label { font-size: 11px; color: var(--faint); margin: 8px 10px 2px; }
+.bubble { padding: 7px 12px; border-radius: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.bubble.mine { background: var(--accent); color: var(--accent-text); }
+.bubble.theirs { background: var(--bubble); color: var(--bubble-text); }
+.bubble.note { background: transparent; color: var(--text); border: 1px dashed var(--line-strong); }
+.meta { font-size: 11px; color: var(--faint); margin: 2px 8px 4px; }
+.typing { display: inline-flex; gap: 4px; padding: 11px 13px; }
+.typing i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .5; animation: blink 1.2s infinite; }
+.typing i:nth-child(2) { animation-delay: .2s } .typing i:nth-child(3) { animation-delay: .4s }
+@keyframes blink { 0%, 80%, 100% { opacity: .25 } 40% { opacity: .9 } }
+@media (prefers-reduced-motion: reduce) { .typing i { animation: none } }
+.card { align-self: center; width: min(540px, 94%); border-radius: 10px; padding: 12px 14px; margin: 10px 0 4px; background: var(--well); border: 1px solid var(--line); }
+.card h4 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.card p { margin: 0; white-space: pre-wrap; }
+.card.need { background: var(--warn-bg); border-color: var(--warn-line); }
+.card.need h4 { color: var(--warn); }
+.card.need form { display: flex; gap: 8px; margin-top: 10px; }
+.card.need input { flex: 1; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--field); outline: none; }
+.card.need input:focus { border-color: var(--accent); }
+.btn { padding: 5px 12px; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 500; font-size: 12px; }
+.btn:disabled { opacity: .4; }
+.link { color: var(--faint); font-size: 11px; align-self: center; margin: 6px 0 8px; }
+.link:hover { color: var(--muted); text-decoration: underline; }
+.composer { display: flex; gap: 8px; align-items: flex-end; padding: 8px 16px 6px; }
+.composer textarea { flex: 1; resize: none; max-height: 140px; min-height: 32px; padding: 6px 12px; border-radius: 16px;
+  border: 1px solid var(--line-strong); background: var(--field); outline: none; line-height: 1.4; }
+.composer textarea:focus { border-color: var(--accent); }
+.send { width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; flex: none; margin-bottom: 2px; }
+.send:disabled { opacity: .3; }
+.hint { color: var(--faint); font-size: 11px; padding: 0 16px 10px 28px; }
+.empty { margin: auto; text-align: center; color: var(--muted); max-width: 360px; padding: 40px 20px; }
+.empty h2 { color: var(--text); font-size: 15px; font-weight: 600; margin: 0 0 6px; }
+.empty p { margin: 0; }
+.empty .btn { margin-top: 14px; }
+
+/* sheets */
+dialog { border: 1px solid var(--line); padding: 0; border-radius: 12px; background: var(--bg); color: var(--text); box-shadow: var(--shadow); width: min(520px, 92vw); }
+dialog::backdrop { background: rgba(0,0,0,.25); }
+.sheet { padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; max-height: 86vh; overflow-y: auto; }
+.sheet h3 { margin: 0 0 2px; font-size: 14px; font-weight: 600; }
+.sheet p { margin: 0; color: var(--muted); font-size: 12px; }
+.sheet label { font-weight: 600; font-size: 12px; margin-top: 8px; }
+.sheet textarea, .sheet input { width: 100%; border: 1px solid var(--line-strong); border-radius: 6px; padding: 7px 10px; background: var(--field); outline: none; }
+.sheet textarea:focus, .sheet input:focus { border-color: var(--accent); }
+.sheet textarea { min-height: 130px; resize: vertical; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
+.sheet .actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 10px; }
+.sheet .spacer { flex: 1; }
+.addr { font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted); word-break: break-all; }
+.err { color: var(--danger); font-size: 12px; min-height: 0; }
+.err:empty { display: none; }
+.ok { color: var(--online); font-size: 12px; }
+.code { font: 500 24px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .06em; text-align: center; padding: 16px 12px; margin: 6px 0; border-radius: 8px; background: var(--well); border: 1px solid var(--line); }
+.cmd { font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; background: var(--well); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; word-break: break-all; -webkit-user-select: text; user-select: text; }
+.section { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 4px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="side-head"><div class="wordmark">Tincan</div>
+      <button class="icon-btn" id="pairTop" title="Pair with a friend" aria-label="Pair with a friend">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
+    </div>
+    <div class="me" id="me"></div>
+    <nav class="contacts" id="contacts"></nav>
+    <div class="side-foot"><button id="briefBtn">Brief</button><button id="settingsBtn">Settings</button></div>
+  </aside>
+  <main class="chat" id="chat"></main>
+</div>
+<dialog id="sheet"></dialog>
+
+<script>
+// The key comes in the URL fragment (fragments are never sent to the server or to other sites).
+// Keep it for this window only and remove it from the address bar.
+const TOKEN = (() => {
+  const m = location.hash.match(/t=([a-f0-9]{48})/)
+  try { if (m) sessionStorage.setItem('tincan-token', m[1]) } catch {}
+  if (m) history.replaceState(null, '', location.pathname)
+  try { return m ? m[1] : (sessionStorage.getItem('tincan-token') || '') } catch { return m ? m[1] : '' }
+})()
+let S = null            // last state from the daemon
+let sel = null          // selected contact name
+let pinned = true       // keep the thread scrolled to the newest message
+let welcomed = false    // first-run sheet shown this session
+const drafts = {}       // composer text per contact
+
+// Tiny DOM helper: text is always set as text, never parsed as HTML.
+function h (tag, attrs, ...kids) {
+  const el = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v)
+    else if (k === 'class') el.className = v
+    else el.setAttribute(k, v === true ? '' : v)
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(String(kid)))
+  return el
+}
+const svg = (d, size = 14) => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('width', size); s.setAttribute('height', size); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.4'); s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round'); const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', d); s.append(p); return s }
+
+async function api (path, body) {
+  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'x-tincan': TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(j.error || r.statusText)
+  return j
+}
+
+function hue (key) { let n = 0; for (const c of key.slice(0, 8)) n = (n * 31 + c.charCodeAt(0)) % 360; return n }
+function avatar (name, key, online) {
+  const hh = hue(key || name)
+  return h('div', { class: 'avatar', style: `background: hsl(${hh} 30% 88%); color: hsl(${hh} 35% 30%)` },
+    (name || '?')[0].toUpperCase(), online ? h('span', { class: 'dot', title: 'Online' }) : null)
+}
+function when (iso) {
+  if (!iso) return ''
+  const d = new Date(iso); const today = new Date()
+  return d.toDateString() === today.toDateString() ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+const convsOf = (c) => S.convs.filter(v => v.peer === c.key).sort((a, b) => a.created.localeCompare(b.created))
+const lastTurn = (c) => { const cs = convsOf(c); const v = cs[cs.length - 1]; return v ? { v, t: v.turns[v.turns.length - 1] } : null }
+const byRecent = (a, b) => ((lastTurn(b)?.v.updated) || '').localeCompare((lastTurn(a)?.v.updated) || '')
+
+// ---------- sidebar ----------
+function renderSide () {
+  document.getElementById('me').replaceChildren(S.me.name + (S.pairing ? ' · pairing' : ''))
+  const list = document.getElementById('contacts')
+  list.replaceChildren(...[...S.contacts].sort(byRecent).map(c => {
+    const lt = lastTurn(c)
+    const waiting = convsOf(c).some(v => v.status === 'waiting')
+    const typing = convsOf(c).some(v => S.thinking.includes(v.id))
+    const prev = typing ? 'Your agent is writing…' : lt ? (lt.t.from === 'them' ? '' : lt.t.from === 'human' ? 'You: ' : 'Your agent: ') + lt.t.text : 'No conversations yet'
+    return h('button', { class: 'contact' + (c.name === sel ? ' sel' : ''), onclick: () => { sel = c.name; render(true) } },
+      avatar(c.name, c.key, c.online),
+      h('div', { class: 'c-mid' },
+        h('div', { class: 'c-top' }, h('span', { class: 'c-name' }, c.name), h('span', { class: 'c-time' }, lt ? when(lt.v.updated) : '')),
+        h('div', { class: 'c-prev' }, waiting ? h('span', { class: 'need' }, 'Needs you · ') : null, prev)))
+  }))
+}
+
+// ---------- conversation ----------
+function renderChat (forceBottom) {
+  const chat = document.getElementById('chat')
+  const c = S.contacts.find(x => x.name === sel)
+  const old = document.getElementById('thread')
+  const keepScroll = old ? old.scrollTop : 0
+  const focusedNeed = document.activeElement?.dataset?.need
+  const needDrafts = {}
+  document.querySelectorAll('input[data-need]').forEach(i => { needDrafts[i.dataset.need] = i.value })
+  const banner = S.claude.checked && !S.claude.ok
+    ? h('div', { class: 'banner' }, 'Tincan needs Claude Code to write messages. Install it from claude.com/code, sign in once in Terminal, then quit and reopen Tincan.')
+    : null
+
+  if (!c) {
+    chat.replaceChildren(banner || '', h('div', { class: 'empty' },
+      h('h2', {}, S.contacts.length ? 'Choose a friend' : 'Pair with a friend'),
+      h('p', {}, S.contacts.length
+        ? 'Pick someone on the left, then tell your agent what to ask theirs.'
+        : 'One of you makes a code and reads it to the other. After that, your agents can reach each other any time.'),
+      S.contacts.length ? null : h('button', { class: 'btn', onclick: openPair }, 'Pair with a friend')))
+    return
+  }
+
+  const head = h('header', { class: 'chat-head' }, avatar(c.name, c.key, c.online),
+    h('div', { class: 'who' }, h('b', {}, c.name), h('span', {}, c.online ? 'Online' : 'Offline. Messages wait until they are back.')),
+    h('button', { class: 'plain', onclick: () => openContact(c) }, 'Rules & memory'))
+
+  const thread = h('section', { class: 'thread', id: 'thread' })
+  const convs = convsOf(c)
+  if (!convs.length) thread.append(h('div', { class: 'empty' }, h('h2', {}, 'Nothing here yet'), h('p', {}, `Tell your agent below what to ask or sort out with ${c.name}. It talks to ${c.name}'s agent and reports back.`)))
+
+  for (const v of convs) {
+    const st = { open: 'in progress', waiting: 'needs you', closed: 'done' }[v.status] || v.status
+    thread.append(h('div', { class: 'divider' }, h('b', {}, v.role === 'initiator' ? 'You asked' : `${c.name} asked`), ` · ${when(v.created)} · ${st}`))
+    let prev = null
+    v.turns.forEach((t, i) => {
+      const side = t.from === 'them' ? 'left' : 'right'
+      const cls = t.from === 'them' ? 'theirs' : t.from === 'human' ? 'note' : 'mine'
+      const label = t.from === 'human' ? (t.answers ? 'Your answer · private' : 'To your agent · private') : t.from === 'them' ? `${c.name}'s agent` : 'Your agent'
+      const row = h('div', { class: 'row ' + side }, prev !== t.from || t.from === 'human' ? h('div', { class: 'label' }, label) : null, h('div', { class: 'bubble ' + cls }, t.text))
+      const lastMine = t.from === 'me' && !v.turns.slice(i + 1).some(x => x.from === 'me')
+      if (lastMine) row.append(h('div', { class: 'meta' }, t.delivered ? 'Delivered' : c.online ? 'Sending' : `Waiting for ${c.name} to come online`))
+      thread.append(row); prev = t.from
+    })
+    if (S.thinking.includes(v.id)) thread.append(h('div', { class: 'row right' }, h('div', { class: 'bubble mine typing', 'aria-label': 'Your agent is writing' }, h('i'), h('i'), h('i'))))
+    if (v.status === 'waiting') {
+      const inp = h('input', { placeholder: 'Your answer. Only your agent sees it.', 'data-need': v.id, autocomplete: 'off' })
+      inp.value = needDrafts[v.id] || ''
+      const btn = h('button', { class: 'btn', type: 'submit' }, 'Answer')
+      thread.append(h('div', { class: 'card need' }, h('h4', {}, 'Your agent needs you'), h('p', {}, v.question || ''),
+        h('form', { onsubmit: async (e) => { e.preventDefault(); if (!inp.value.trim()) return; btn.disabled = true; try { await api('/api/answer', { conv: v.id, text: inp.value }) } catch (err) { alert(err.message); btn.disabled = false } } }, inp, btn)))
+      if (focusedNeed === v.id) setTimeout(() => { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length) })
+    }
+    if (v.report) thread.append(h('div', { class: 'card' }, h('h4', {}, 'Report'), h('p', {}, v.report)))
+    if (v.status !== 'closed' && !S.thinking.includes(v.id)) thread.append(h('button', { class: 'link', onclick: async () => { if (confirm('End this conversation and get the report?')) await api('/api/end', { conv: v.id }) } }, 'End conversation'))
+  }
+
+  const ta = h('textarea', { rows: 1, placeholder: `What should your agent ask ${c.name}?`, 'aria-label': 'Message to your agent' })
+  ta.value = drafts[c.name] || ''
+  const send = h('button', { class: 'send', type: 'submit', 'aria-label': 'Send', disabled: !ta.value.trim() }, svg('M12 19V5M6 11l6-6 6 6', 13))
+  const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; send.disabled = !ta.value.trim() }
+  ta.addEventListener('input', () => { drafts[c.name] = ta.value; grow() })
+  const submit = async (e) => {
+    e?.preventDefault(); const text = ta.value.trim(); if (!text) return
+    send.disabled = true
+    try { await api('/api/talk', { peer: c.name, objective: text }); drafts[c.name] = ''; ta.value = ''; grow() } catch (err) { alert(err.message) } finally { send.disabled = !ta.value.trim() }
+  }
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) submit(e) })
+  const composer = h('form', { class: 'composer', onsubmit: submit }, ta, send)
+
+  const wasComposerFocused = document.activeElement?.tagName === 'TEXTAREA' && document.activeElement.closest('.composer')
+  chat.replaceChildren(...[banner, head, thread, composer, h('div', { class: 'hint' }, `Starts a new conversation. Your agent follows your brief and your rules for ${c.name}.`)].filter(Boolean))
+  thread.addEventListener('scroll', () => { pinned = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80 })
+  if (forceBottom) pinned = true
+  requestAnimationFrame(() => { grow(); thread.scrollTop = pinned ? thread.scrollHeight : keepScroll })
+  if (wasComposerFocused || forceBottom) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length) }
+}
+
+function render (forceBottom) {
+  if (!S) return
+  if (!sel && S.contacts.length) sel = [...S.contacts].sort(byRecent)[0].name
+  renderSide(); renderChat(forceBottom)
+}
+
+// ---------- sheets ----------
+const sheet = document.getElementById('sheet')
+function openSheet (...kids) { sheet.replaceChildren(h('div', { class: 'sheet' }, ...kids)); if (!sheet.open) sheet.showModal() }
+const closeBtn = (label = 'Cancel') => h('button', { class: 'plain', type: 'button', onclick: () => sheet.close() }, label)
+
+function openWelcome () {
+  const name = h('input', { value: S.me.name, autocomplete: 'off', 'aria-label': 'Your name' })
+  const ta = h('textarea', { style: 'min-height: 260px' }); ta.value = S.brief
+  const err = h('div', { class: 'err' })
+  openSheet(h('h3', {}, 'Welcome to Tincan'),
+    h('p', {}, "Tincan lets your agent talk to a friend's agent directly, Mac to Mac. No server in between. You decide what it may share, and it asks you before promising anything."),
+    h('label', {}, 'Your name'), h('p', {}, 'Friends see this when you pair.'), name,
+    h('label', {}, 'Your brief'), h('p', {}, 'What your agent may share and what it must keep private. You can change it any time.'), ta, err,
+    h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: async () => {
+      try { await api('/api/me', { name: name.value.trim(), brief: ta.value, setup: true }); sheet.close() } catch (e) { err.textContent = e.message }
+    } }, 'Continue')))
+  sheet.addEventListener('cancel', (e) => { if (!S.me.setup) e.preventDefault() }, { once: true })
+}
+
+function openBrief () {
+  const ta = h('textarea', { style: 'min-height: 320px' }); ta.value = S.brief
+  openSheet(h('h3', {}, 'Your brief'),
+    h('p', {}, 'Your agent reads this before every message: what it may share, what it must never share, and what it may agree to without asking you. Friends never see this file.'),
+    ta, h('div', { class: 'actions' }, closeBtn(), h('button', { class: 'btn', onclick: async () => { await api('/api/brief', { text: ta.value }); sheet.close() } }, 'Save')))
+}
+
+function openSettings () {
+  const name = h('input', { value: S.me.name, autocomplete: 'off', 'aria-label': 'Your name' })
+  const err = h('div', { class: 'err' })
+  const status = h('p', {}, 'Checking…')
+  const cmd = h('div', { class: 'cmd', hidden: true })
+  const connect = h('button', { class: 'plain', hidden: true, onclick: async () => {
+    connect.disabled = true; status.textContent = 'Connecting…'
+    try { await api('/api/claude/connect', {}); check() } catch (e) { status.textContent = e.message; connect.disabled = false }
+  } }, 'Connect')
+  async function check () {
+    try {
+      const r = await api('/api/claude/status', {})
+      cmd.textContent = r.command; cmd.hidden = r.connected
+      status.replaceChildren(r.connected ? h('span', { class: 'ok' }, 'Connected. In Claude Code you can now say "ask my friend\'s agent on Tincan …".') : 'Not connected.')
+      connect.hidden = r.connected; connect.disabled = false
+    } catch (e) { status.textContent = e.message }
+  }
+  openSheet(h('h3', {}, 'Settings'),
+    h('label', {}, 'Your name'), name,
+    h('div', { class: 'actions', style: 'margin-top:4px' }, err, h('span', { class: 'spacer' }), h('button', { class: 'plain', onclick: async () => {
+      try { await api('/api/me', { name: name.value.trim() }); err.textContent = '' } catch (e) { err.textContent = e.message }
+    } }, 'Save name')),
+    h('div', { class: 'section' }),
+    h('label', {}, 'Use from Claude Code'),
+    h('p', {}, 'Lets your own Claude Code sessions start conversations and read reports. Adds Tincan to Claude Code\'s tool list for your Mac user.'),
+    h('div', { class: 'actions', style: 'justify-content:space-between; margin-top:4px' }, status, connect),
+    cmd,
+    h('div', { class: 'section' }),
+    h('label', {}, 'Claude Code'), h('p', {}, S.claude.ok ? S.claude.version : S.claude.checked ? 'Not found.' : 'Checking…'),
+    h('label', {}, 'Your address'), h('div', { class: 'addr' }, S.me.address),
+    h('div', { class: 'actions' }, closeBtn('Done')))
+  check()
+}
+
+function openContact (c) {
+  const name = h('input', { value: c.name, autocomplete: 'off', 'aria-label': 'Name' })
+  const rules = h('textarea', { placeholder: `For example: with ${c.name} you may share which repo I'm working in and agree to review requests. Never share client code.` }); rules.value = c.rules
+  const mem = h('textarea', { placeholder: 'Empty. Your agent fills this in after each conversation.' }); mem.value = c.memory
+  const err = h('div', { class: 'err' })
+  const undo = c.memoryPrev && c.memoryPrev !== c.memory
+    ? h('button', { class: 'link', type: 'button', style: 'align-self:flex-start; margin:0', onclick: () => { mem.value = c.memoryPrev } }, 'Undo the last automatic update')
+    : null
+  const remove = h('button', { class: 'plain danger', type: 'button', onclick: async () => {
+    if (!confirm(`Remove ${c.name}? Their agent will no longer be able to reach yours. You can pair again later.`)) return
+    await api('/api/contact/remove', { name: c.name }); sel = null; sheet.close()
+  } }, 'Remove')
+  openSheet(h('h3', {}, c.name),
+    h('label', {}, 'Name'), name,
+    h('label', {}, 'Rules'), h('p', {}, `For ${c.name} only. These override your brief.`), rules,
+    h('label', {}, 'Memory'),
+    h('p', {}, `What your agent has learned about ${c.name}, updated after each conversation` + (c.memoryUpdated ? ` (last ${when(c.memoryUpdated)})` : '') + '. Facts only: nothing here gives your agent permission to do anything.'), mem, undo,
+    h('label', {}, 'Safety code'), h('p', {}, `${c.name} should see the same numbers in their app.`), h('div', { class: 'addr', style: 'font-size:13px' }, c.safety),
+    err,
+    h('div', { class: 'actions' }, remove, h('span', { class: 'spacer' }), closeBtn(), h('button', { class: 'btn', onclick: async () => {
+      try { await api('/api/contact', { name: c.name, rules: rules.value, memory: mem.value, rename: name.value.trim() }); if (name.value.trim()) sel = name.value.trim(); sheet.close() } catch (e) { err.textContent = e.message }
+    } }, 'Save')))
+}
+
+function openPair () {
+  const inp = h('input', { placeholder: 'XXXX-XXXX-XXXX-XXXX', autocomplete: 'off', spellcheck: 'false', style: 'font-family: ui-monospace, Menlo, monospace; letter-spacing: .05em' })
+  const err = h('div', { class: 'err' })
+  const codeBox = h('div', { class: 'code' }, S.pairing?.code || '')
+  const showCode = (code) => { codeBox.textContent = code; made.hidden = false; choose.hidden = true }
+  const made = h('div', { hidden: !S.pairing?.code },
+    h('p', {}, 'Read this code to your friend on a call or in person. They choose Pair, then type it under "I have a code". It works once, for 10 minutes.'),
+    codeBox,
+    h('div', { class: 'actions' }, h('button', { class: 'plain', onclick: async () => { await api('/api/pair/cancel', {}); sheet.close() } }, 'Stop pairing'), closeBtn('Close')))
+  const choose = h('div', { hidden: !!S.pairing?.code },
+    h('p', {}, 'You pair once. One of you makes a code, the other types it in.'),
+    h('div', { class: 'actions', style: 'justify-content:flex-start' }, h('button', { class: 'btn', onclick: async () => {
+      try { const r = await api('/api/pair', {}); showCode(r.code) } catch (e) { err.textContent = e.message }
+    } }, 'Make a code')),
+    h('label', {}, 'I have a code'), inp, err,
+    h('div', { class: 'actions' }, closeBtn(), h('button', { class: 'btn', onclick: async () => {
+      try { await api('/api/pair', { code: inp.value }); sheet.close() } catch (e) { err.textContent = e.message }
+    } }, 'Join')))
+  openSheet(h('h3', {}, 'Pair with a friend'), choose, made)
+}
+
+document.getElementById('briefBtn').onclick = openBrief
+document.getElementById('settingsBtn').onclick = openSettings
+document.getElementById('pairTop').onclick = openPair
+
+// ---------- live updates ----------
+let loading = false; let again = false
+async function load () {
+  if (loading) { again = true; return }
+  loading = true
+  try {
+    const known = S ? S.contacts.length : -1
+    S = await api('/api/state')
+    if (sheet.open) { renderSide() } else render()
+    if (known !== -1 && S.contacts.length > known) { sel = S.contacts[S.contacts.length - 1].name; if (sheet.open) sheet.close(); render(true) }
+    if (!S.me.setup && !welcomed) { welcomed = true; openWelcome() }
+  } catch (e) { console.error(e) } finally { loading = false; if (again) { again = false; load() } }
+}
+function connect () {
+  if (!TOKEN) return
+  const es = new EventSource('/api/events?token=' + TOKEN)
+  es.onmessage = () => load()
+  es.onerror = () => { es.close(); setTimeout(connect, 2000) }
+}
+addEventListener('hashchange', () => { if (/t=/.test(location.hash)) location.reload() })
+if (!TOKEN) {
+  document.getElementById('chat').replaceChildren(h('div', { class: 'empty' }, h('h2', {}, 'Open Tincan from the app'), h('p', {}, 'This page needs a key that only your Mac has. Open the Tincan app, or run "tincan app" in Terminal.')))
+} else { load().then(() => render(true)); connect() }
+</script>
+</body>
+</html>

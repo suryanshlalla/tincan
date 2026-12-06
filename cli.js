@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { fileURLToPath } from 'node:url'
+import * as A from './lib/actions.js'
+import { P, HOME, daemonRunning, loadContacts, ensureDirs, readJSON } from './lib/store.js'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const [cmd, ...args] = process.argv.slice(2)
+
+const HELP = `tincan: let your agent talk to a friend's agent, Mac to Mac.
+
+  tincan init <your-name>          create your agent's address (once)
+  tincan start                     run the daemon in this window (or: install)
+  tincan install | uninstall       run the daemon in the background at login (launchd)
+  tincan whoami                    show your agent's address
+  tincan pair                      make a pairing code; read it to your friend (valid 10 min)
+  tincan pair <CODE>               join the code your friend read to you
+  tincan add <name> <address>      or add a contact by their address
+  tincan contacts                  list contacts (and who is online)
+  tincan rename <name> <new-name>  rename a contact
+  tincan remove <name>             remove a contact (their agent can no longer reach yours)
+  tincan stats                     how the beta is going (all numbers stay on this Mac)
+  tincan talk <name> "<what to find out or agree>" [--turns N]
+  tincan app                       open the app (chat window)
+  tincan answer <id> "<answer>"    answer when your agent needs you
+  tincan end <id>                  end a conversation and get the report
+  tincan list                      list conversations
+  tincan show [id|last]            transcript + report
+  tincan status                    daemon, queue
+  tincan brief                     open your brief (what your agent may share)
+
+  Data: ${HOME}`
+
+function warnDaemon () { if (!daemonRunning()) console.log('Note: the daemon is not running. Start it with `tincan start` (or `tincan install`).') }
+
+const LABEL = 'com.tincan.daemon'
+const PLIST = path.join(os.homedir(), 'Library/LaunchAgents', LABEL + '.plist')
+
+try {
+  switch (cmd) {
+    case 'init': {
+      const r = A.init(args[0])
+      console.log(`Your agent: ${r.name}\nAddress:    ${r.address}\nBrief:      ${r.profile}  <- edit this: what your agent may share\n\nNext: tincan start   (then pair with a friend)`)
+      break
+    }
+    case 'start':
+      await import('./daemon.js')
+      break
+    case 'whoami': {
+      const r = A.whoami(); if (!r) { console.log('Not set up. Run: tincan init <your-name>'); break }
+      console.log(`${r.name}\n${r.address}\ndaemon: ${r.daemon ? 'running' : 'stopped'}`)
+      break
+    }
+    case 'pair': {
+      const code = args.join('')
+      if (!daemonRunning()) { console.log('Start the daemon first: tincan start (or install)'); break }
+      const pairFile = P.status + '.pair'
+      fs.rmSync(pairFile, { force: true })
+      A.pair(code)
+      const t0 = Date.now()
+      let made = null
+      while (!made && Date.now() - t0 < 15000) { await new Promise(r => setTimeout(r, 300)); made = readJSON(pairFile, null) }
+      fs.rmSync(pairFile, { force: true })
+      if (!made) { console.log('The daemon did not answer. Check: tincan status'); break }
+      console.log(code
+        ? 'Joining your friend\'s code. Waiting for their Mac (up to 10 minutes)...'
+        : `Your pairing code:  ${made.code}\n\nRead it to your friend (call or in person, not a group chat). They run:\n  tincan pair ${made.code}\nValid for 10 minutes. Waiting...`)
+      const before = new Set(Object.keys(loadContacts()))
+      while (Date.now() - t0 < 10 * 60 * 1000) {
+        await new Promise(r => setTimeout(r, 2000))
+        const added = Object.keys(loadContacts()).filter(n => !before.has(n))
+        if (added.length) { const c = loadContacts()[added[0]]; console.log(`Paired with ${added[0]}. Safety code: ${c.safety}\nCheck that your friend sees the same safety code. Then try: tincan talk ${added[0]} "..."`); process.exit(0) }
+      }
+      console.log('No one joined in 10 minutes. Check the code and that both daemons are running.')
+      break
+    }
+    case 'add': A.addContact(args[0], args[1]); console.log(`Added ${args[0]}.`); warnDaemon(); break
+    case 'remove': A.removeContact(args[0]); warnDaemon(); console.log(`Removed ${args[0]}.`); break
+    case 'rename': A.renameContact(args[0], args[1]); warnDaemon(); console.log(`Renamed ${args[0]} to ${args[1]}.`); break
+    case 'stats': console.log(JSON.stringify(A.stats(), null, 2)); break
+    case 'contacts': {
+      const cs = A.contacts(); if (!cs.length) console.log('No contacts yet. Pair first: tincan pair "three secret words"')
+      for (const c of cs) console.log(`${c.online ? '●' : '○'} ${c.name.padEnd(16)} ${c.address.slice(0, 16)}...`)
+      break
+    }
+    case 'talk': {
+      const ti = args.indexOf('--turns'); let turns
+      if (ti !== -1) { turns = args[ti + 1]; args.splice(ti, 2) }
+      const r = A.talk(args[0], args.slice(1).join(' '), turns); warnDaemon()
+      console.log(`Started conversation ${r.conversation} with ${r.with}'s agent. Follow it: tincan show ${r.conversation}`)
+      break
+    }
+    case 'app': {
+      const st = daemonRunning(); if (!st) { console.log('Start the daemon first: tincan start (or install)'); break }
+      let token = ''; try { token = fs.readFileSync(P.uiToken, 'utf8').trim() } catch {}
+      const url = (st.app || 'http://127.0.0.1:4777') + '/#t=' + token
+      const { spawn } = await import('node:child_process')
+      const chrome = '/Applications/Google Chrome.app'
+      if (fs.existsSync(chrome)) spawn('open', ['-na', chrome, '--args', `--app=${url}`, '--window-size=1080,760'], { stdio: 'ignore', detached: true }).unref()
+      else spawn('open', [url], { stdio: 'ignore', detached: true }).unref()
+      console.log('Opening the app')
+      break
+    }
+    case 'answer': A.answer(args[0], args.slice(1).join(' ')); warnDaemon(); console.log('Sent to your agent.'); break
+    case 'end': A.end(args[0]); warnDaemon(); console.log('Ending; the report follows shortly.'); break
+    case 'list': {
+      const cs = A.conversations(); if (!cs.length) console.log('No conversations yet.')
+      for (const c of cs) console.log(`${c.id}  ${c.status.padEnd(6)} ${c.role === 'initiator' ? '→' : '←'} ${c.with.padEnd(14)} ${String(c.messages).padStart(2)} msgs  ${(c.objective || '').slice(0, 50)}`)
+      break
+    }
+    case 'show': { const c = A.show(args[0]); console.log(c ? A.formatConv(c) : 'Not found.'); break }
+    case 'status': console.log(JSON.stringify(A.status(), null, 2)); break
+    case 'brief': ensureDirs(); console.log(P.profile); (await import('node:child_process')).spawn('open', ['-t', P.profile]); break
+    case 'install': {
+      const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${LABEL}</string>
+  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>${path.join(here, 'daemon.js')}</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${process.env.PATH}</string><key>TINCAN_HOME</key><string>${HOME}</string></dict>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${path.join(HOME, 'daemon.out')}</string>
+  <key>StandardErrorPath</key><string>${path.join(HOME, 'daemon.err')}</string>
+</dict></plist>`
+      fs.writeFileSync(PLIST, plist)
+      const { execFileSync } = await import('node:child_process')
+      try { execFileSync('launchctl', ['bootout', `gui/${process.getuid()}`, PLIST], { stdio: 'ignore' }) } catch {}
+      execFileSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, PLIST])
+      console.log(`Installed. The daemon now runs in the background and at login.\nLogs: ${path.join(HOME, 'tincan.log')}`)
+      break
+    }
+    case 'uninstall': {
+      const { execFileSync } = await import('node:child_process')
+      try { execFileSync('launchctl', ['bootout', `gui/${process.getuid()}`, PLIST], { stdio: 'ignore' }) } catch {}
+      fs.rmSync(PLIST, { force: true }); console.log('Removed the background daemon. Your address and contacts are kept.')
+      break
+    }
+    default: console.log(HELP)
+  }
+} catch (e) {
+  console.error('Error:', e.message); process.exit(1)
+}

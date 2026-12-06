@@ -1,0 +1,506 @@
+#!/usr/bin/env node
+// The always-on part. One per Mac. It:
+//  - announces this agent on the public Hyperswarm DHT under its public key
+//    (free, run by volunteers, no account; it only helps two Macs find each other),
+//  - connects directly and encrypted (Noise) to saved contacts, and nobody else,
+//  - queues messages while a friend is offline and delivers them later,
+//  - wakes the local agent CLI to answer, pauses to ask you when it needs a decision,
+//  - writes a report and updates its memory of that friend when a conversation ends,
+//  - serves the app (http://127.0.0.1:4777), only to this Mac.
+import fs from 'node:fs'
+import path from 'node:path'
+import http from 'node:http'
+import crypto from 'node:crypto'
+import { spawn, execFile } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
+import { fileURLToPath } from 'node:url'
+import Hyperswarm from 'hyperswarm'
+import b4a from 'b4a'
+import {
+  P, HOME, lockDown, readJSON, writeJSON, writeText, newId, now, loadIdentity, loadConfig,
+  loadContacts, contactByKey, findContact, loadConv, saveConv, listConvs, readMemory, readPrevMemory, writeMemory, updateContact,
+  removeContact, renameContact, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event
+} from './lib/store.js'
+import { think, compileMemory, agentTurns, readProfile, engineEnv } from './lib/brain.js'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const PAIR_WINDOW_MS = 10 * 60 * 1000
+const MAX_LINE = 64 * 1024 // one protocol message
+const OUTBOX_TTL_MS = 14 * 24 * 3600 * 1000 // undelivered messages expire after 14 days
+const UNPAIRED_TIMEOUT_MS = 15 * 1000
+const ID_RE = /^[a-f0-9]{12}$/
+
+lockDown()
+const id = loadIdentity()
+if (!id) { console.error('No identity yet. Run: tincan init <your-name>'); process.exit(1) }
+const myKey = id.publicKey
+
+function log (...a) {
+  const line = `${now()} ${clean(a.join(' '))}`
+  console.log(line)
+  try { fs.appendFileSync(P.log, line + '\n', { mode: 0o600 }) } catch {}
+}
+
+// ---------------- live updates for the app ----------------
+const sse = new Set()
+const thinking = new Set() // conv ids whose agent is composing
+let changeTimer = null
+function changed () {
+  clearTimeout(changeTimer)
+  changeTimer = setTimeout(() => { for (const res of sse) res.write('data: change\n\n') }, 60)
+}
+
+// ---------------- pairing ----------------
+// Both people type the same secret phrase once. The phrase picks a meeting point on
+// the DHT and proves to each side that the other knows it. Afterwards each Mac saves
+// the other's public key, and the phrase is never needed again.
+// One person makes a code in the app and reads it to the other (call, or in person).
+let pairing = null // { code, topic, mac, until }
+const pairProof = (mac, from, to) => crypto.createHmac('sha256', mac).update(`pair|${from}|${to}`).digest('hex')
+const pairingActive = () => pairing && Date.now() < pairing.until
+
+// raw empty = make a new code. Returns the code (shown to the person who made it).
+function startPairing (raw) {
+  const code = raw && String(raw).trim() ? normalizeCode(raw) : normalizeCode(newPairCode())
+  if (pairing) stopPairing('replaced')
+  const { topic, mac } = pairKeys(code)
+  pairing = { code: code.match(/.{4}/g).join('-'), topic, mac, until: Date.now() + PAIR_WINDOW_MS }
+  log('pairing open for 10 minutes')
+  swarm.join(pairing.topic, { server: true, client: true })
+  setTimeout(() => { if (pairing && Date.now() >= pairing.until) stopPairing('timed out') }, PAIR_WINDOW_MS + 1000)
+  changed()
+  return pairing.code
+}
+
+function stopPairing (why) {
+  if (!pairing) return
+  swarm.leave(pairing.topic).catch(() => {})
+  log('pairing closed:', why)
+  pairing = null
+  changed()
+}
+
+// ---------------- swarm ----------------
+const swarm = new Hyperswarm({
+  keyPair: { publicKey: b4a.from(id.publicKey, 'hex'), secretKey: b4a.from(id.secretKey, 'hex') },
+  // Return true to REJECT. Only saved contacts get in, plus anyone during a pairing window
+  // (they must still prove they know the phrase).
+  firewall: (remotePublicKey) => {
+    const k = b4a.toString(remotePublicKey, 'hex')
+    return !(contactByKey(k) || pairingActive())
+  }
+})
+
+const live = new Map() // peerKey -> connection
+
+function send (conn, obj) {
+  try { conn.write(JSON.stringify(obj) + '\n') } catch (e) { log('send failed:', e.message) }
+}
+
+swarm.on('connection', (conn) => {
+  const peer = b4a.toString(conn.remotePublicKey, 'hex')
+  let buf = ''
+  const dec = new StringDecoder('utf8')
+  conn.on('error', () => {})
+  conn.on('close', () => { if (live.get(peer) === conn) { live.delete(peer); log('offline:', nameOf(peer)); changed() } })
+  conn.on('data', (d) => {
+    buf += dec.write(d)
+    let i
+    while ((i = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1)
+      if (line.length > MAX_LINE) { log('dropping oversized message from', nameOf(peer)); continue }
+      if (!line.trim()) continue
+      let msg; try { msg = JSON.parse(line) } catch { continue }
+      if (!msg || typeof msg !== 'object') continue
+      handle(peer, conn, msg).catch(e => log('handle error:', e.stack || e.message))
+    }
+    if (buf.length > MAX_LINE) { log('dropping oversized data from', nameOf(peer)); conn.destroy() }
+  })
+
+  if (contactByKey(peer)) {
+    send(conn, { t: 'hello', v: 2 })
+    live.set(peer, conn)
+    log('online:', nameOf(peer))
+    flush(peer)
+    changed()
+  } else if (pairingActive()) {
+    // A stranger during pairing: they get only a proof bound to both addresses, and have 15 s to prove the same code.
+    send(conn, { t: 'pair', name: id.name, proof: pairProof(pairing.mac, myKey, peer) })
+    setTimeout(() => { if (!contactByKey(peer)) conn.destroy() }, UNPAIRED_TIMEOUT_MS)
+  } else {
+    conn.destroy()
+  }
+})
+
+function nameOf (key) { return contactByKey(key)?.name || key.slice(0, 8) }
+
+// ---------------- outbox (survives restarts; resent until acknowledged) ----------------
+const outFile = (peer) => path.join(P.outbox, peer + '.json')
+function enqueue (peer, msg) {
+  const q = readJSON(outFile(peer), [])
+  q.push(msg); writeJSON(outFile(peer), q)
+  const conn = live.get(peer); if (conn) send(conn, msg)
+}
+function flush (peer) {
+  const conn = live.get(peer); if (!conn) return
+  const q = readJSON(outFile(peer), [])
+  const fresh = q.filter(m => Date.now() - Date.parse(m.at || 0) < OUTBOX_TTL_MS)
+  if (fresh.length !== q.length) { writeJSON(outFile(peer), fresh); log(`expired ${q.length - fresh.length} undelivered message(s) to ${nameOf(peer)}`) }
+  for (const msg of fresh) send(conn, msg)
+}
+function acked (peer, msgId) {
+  const q = readJSON(outFile(peer), [])
+  const rest = q.filter(m => m.id !== msgId)
+  if (rest.length !== q.length) { writeJSON(outFile(peer), rest); markDelivered(peer, msgId) }
+}
+function markDelivered (peer, msgId) {
+  for (const conv of listConvs()) {
+    if (conv.peer !== peer) continue
+    const t = conv.turns.find(t => t.id === msgId && t.from === 'me')
+    if (t && !t.delivered) { t.delivered = now(); saveConv(conv); changed(); event('delivered', { conv: conv.id, ms: Date.parse(t.delivered) - Date.parse(t.at) }); return }
+  }
+}
+
+// ---------------- conversation engine ----------------
+const chains = new Map() // key -> promise, so one conversation (or one memory file) changes one step at a time
+function serial (key, fn) {
+  const next = (chains.get(key) || Promise.resolve()).then(fn).catch(e => log(key, 'error:', e.message))
+  chains.set(key, next)
+  return next
+}
+
+function save (conv) { conv.updated = now(); saveConv(conv); changed() }
+
+function sendTurn (conv, text, end) {
+  const msg = { t: 'msg', id: newId(), conv: conv.id, text, end: !!end, at: now() }
+  conv.turns.push({ from: 'me', text, at: msg.at, id: msg.id })
+  if (end) conv.status = 'closed'
+  save(conv)
+  enqueue(conv.peer, msg)
+  event('msg_out', { conv: conv.id, peer: conv.peer.slice(0, 8), chars: text.length })
+  log(`-> ${conv.peerName} [${conv.id}]${end ? ' (end)' : ''}: ${text.slice(0, 100)}`)
+}
+
+function finish (conv, report) {
+  conv.status = 'closed'
+  conv.question = null
+  conv.report = report || '(no report)'
+  save(conv)
+  const file = path.join(P.reports, `${conv.created.slice(0, 10)}-${conv.peerName}-${conv.id}.md`)
+  const body = [
+    `# ${conv.role === 'initiator' ? 'You asked' : 'Asked by'} ${conv.peerName}'s agent`,
+    '', conv.role === 'initiator' ? `**Objective:** ${conv.objective}` : '', '',
+    '## Report', '', conv.report, '',
+    '## Conversation', '',
+    ...conv.turns.map(t => `**${t.from === 'me' ? 'My agent' : t.from === 'human' ? 'Me (private)' : conv.peerName + "'s agent"}:** ${t.text}\n`)
+  ].join('\n')
+  writeText(file, body)
+  const asks = conv.turns.filter(t => t.from === 'human' && t.answers).length
+  event('close', { conv: conv.id, peer: conv.peer.slice(0, 8), role: conv.role, turns: agentTurns(conv), asks, capped: !!conv.capped, ms: Date.now() - Date.parse(conv.created) })
+  log(`report ready [${conv.id}]`)
+  notify(`${conv.peerName}: ${conv.report.slice(0, 180)}`)
+  // Fold what was learned into the memory of this friend.
+  serial('mem:' + conv.peer, async () => {
+    const mem = await compileMemory(loadConv(conv.id) || conv)
+    if (mem) { writeMemory(conv.peer, mem); updateContactByKey(conv.peer, { memoryUpdated: now() }); log(`memory of ${conv.peerName} updated`); changed() }
+  })
+}
+
+function notify (text) {
+  if (process.platform !== 'darwin' || !loadConfig().notify) return
+  const s = (x) => '"' + x.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
+  spawn('osascript', ['-e', `display notification ${s(text)} with title "Tincan"`], { stdio: 'ignore' }).on('error', () => {})
+}
+
+async function step (conv, mode) {
+  const max = conv.maxTurns || loadConfig().maxTurns
+  thinking.add(conv.id); changed()
+  let r
+  try {
+    r = await think(conv, mode)
+    if (!r.ok) { event('parse_fail', { conv: conv.id }); log(`unreadable reply from the engine [${conv.id}], retrying`); r = await think(conv, mode) }
+  } catch (e) {
+    r = { ok: false }; log(`engine failed [${conv.id}]: ${e.message}`)
+  } finally { thinking.delete(conv.id); changed() }
+  conv = loadConv(conv.id) || conv // pick up anything saved while thinking
+  if (mode === 'final') return finish(conv, r.ok ? r.report : '(your agent could not write a report; open the conversation to read it)')
+  if (!r.ok) {
+    // Never send raw engine output to the other side. Hand it to the human instead.
+    conv.status = 'waiting'
+    conv.question = 'Your agent could not write a proper reply. Tell it what to say next, or end the conversation.'
+    save(conv); notify(`Your agent needs you (${conv.peerName})`)
+    return
+  }
+
+  let { message, done, report, askHuman } = r
+  if (askHuman && !done) {
+    if (message) sendTurn(conv, message, false)
+    conv.status = 'waiting'
+    conv.question = askHuman
+    save(conv)
+    event('ask', { conv: conv.id, peer: conv.peer.slice(0, 8) })
+    log(`waiting for you [${conv.id}]: ${askHuman}`)
+    notify(`Your agent needs you (${conv.peerName}): ${askHuman}`)
+    return
+  }
+  if (!message) message = done ? 'Thanks, that is all from my side.' : '(no message)'
+  if (!done && agentTurns(conv) + 1 >= max) { done = true; conv.capped = true } // hard cap; a capped conversation never reopens
+  sendTurn(conv, message, done)
+  if (done) {
+    if (!report) { thinking.add(conv.id); changed(); try { report = (await think(conv, 'final')).report } catch (e) { log('report failed:', e.message) } finally { thinking.delete(conv.id); changed() } }
+    finish(conv, report)
+  }
+}
+
+async function handle (peer, conn, msg) {
+  if (msg.t === 'hello') return
+  if (msg.t === 'pair') return onPair(peer, conn, msg)
+  const contact = contactByKey(peer)
+  if (!contact) return
+  if (msg.t === 'ack') return typeof msg.id === 'string' && ID_RE.test(msg.id) ? acked(peer, msg.id) : undefined
+  if (msg.t !== 'msg' || typeof msg.text !== 'string' || !ID_RE.test(msg.conv || '') || !ID_RE.test(msg.id || '')) return
+
+  return serial(msg.conv, async () => {
+    const ack = () => send(conn, { t: 'ack', id: msg.id }) // only after it is saved (or deliberately dropped)
+    let conv = loadConv(msg.conv)
+    if (conv && conv.peer !== peer) return ack() // someone else's conversation id
+    if (conv && conv.turns.some(t => t.from === 'them' && t.id === msg.id)) return ack() // duplicate delivery
+    if (!quotaOk(peer, !conv)) { event('quota_drop', { peer: peer.slice(0, 8) }); log(`over the limit, dropped a message from ${contact.name}`); return ack() }
+    if (!conv) {
+      conv = { id: msg.conv, peer, peerName: contact.name, role: 'responder', objective: null, status: 'open', turns: [], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
+      log(`new conversation from ${contact.name} [${conv.id}]`)
+    }
+    if (conv.status === 'closed' && (conv.capped || (conv.reopened || 0) >= 3)) { log(`ignored a message on a finished conversation [${conv.id}]`); return ack() }
+    conv.turns.push({ from: 'them', text: clean(msg.text).slice(0, 8000), at: now(), id: msg.id })
+    const wasClosed = conv.status === 'closed'
+    if (wasClosed && !msg.end) { conv.status = 'open'; conv.report = null; conv.reopened = (conv.reopened || 0) + 1 } // they came back to it
+    save(conv)
+    ack()
+    event('msg_in', { conv: conv.id, peer: peer.slice(0, 8), chars: msg.text.length })
+    log(`<- ${contact.name} [${conv.id}]${msg.end ? ' (end)' : ''}: ${msg.text.slice(0, 100)}`)
+    if (conv.status === 'waiting') return // you have the floor; your agent continues after you answer
+    if (wasClosed && msg.end) return
+    await step(conv, msg.end ? 'final' : 'reply')
+  })
+}
+
+function onPair (peer, conn, msg) {
+  if (!pairingActive() || typeof msg.proof !== 'string') return
+  const want = pairProof(pairing.mac, peer, myKey)
+  if (msg.proof.length !== want.length || !crypto.timingSafeEqual(Buffer.from(msg.proof), Buffer.from(want))) { log('pairing: wrong code from', peer.slice(0, 8)); return conn.destroy() }
+  const contacts = loadContacts()
+  const existing = contactByKey(peer)
+  let name = existing?.name || String(msg.name || 'friend').replace(/[^\w.-]/g, '').slice(0, 30) || 'friend'
+  if (!existing && contacts[name]) name = name + '-' + peer.slice(0, 4) // never overwrite someone you already have
+  contacts[name] = { rules: '', ...(existing || {}), key: peer, added: existing?.added || now(), safety: safetyCode(myKey, peer) }
+  delete contacts[name].name
+  writeJSON(P.contacts, contacts)
+  log(`paired with ${name} (${peer.slice(0, 16)}...), safety code ${contacts[name].safety}`)
+  notify(`Paired with ${name}'s agent. Safety code ${contacts[name].safety}`)
+  event('paired', { peer: peer.slice(0, 8) })
+  send(conn, { t: 'hello', v: 2 })
+  live.set(peer, conn)
+  swarm.joinPeer(b4a.from(peer, 'hex'))
+  stopPairing('done')
+  flush(peer)
+}
+
+function updateContactByKey (key, patch) { const c = contactByKey(key); if (c) updateContact(c.name, patch) }
+
+// Per-friend limits, so a friend's agent (or a bug) cannot burn your Claude quota or RAM.
+const quotas = new Map() // peer -> { convs: [times], msgs: [times] }
+function quotaOk (peer, isNewConv) {
+  const cfg = loadConfig(); const t = Date.now()
+  const q = quotas.get(peer) || { convs: [], msgs: [] }
+  q.convs = q.convs.filter(x => t - x < 24 * 3600e3); q.msgs = q.msgs.filter(x => t - x < 3600e3)
+  quotas.set(peer, q)
+  if (q.msgs.length >= cfg.msgsPerHour) return false
+  if (isNewConv && q.convs.length >= cfg.newConvsPerDay) return false
+  q.msgs.push(t); if (isNewConv) q.convs.push(t)
+  return true
+}
+
+// ---------------- actions (used by the app and by CLI request files) ----------------
+function startTalk (peerName, objective, maxTurns, convId) {
+  const c = findContact(peerName)
+  if (!c) throw new Error('no contact ' + peerName)
+  if (!String(objective || '').trim()) throw new Error('tell your agent what to ask')
+  const conv = { id: convId || newId(), peer: c.key, peerName: c.name, role: 'initiator', objective: String(objective).trim(), status: 'open', turns: [{ from: 'human', text: String(objective).trim(), at: now(), id: newId() }], created: now(), updated: now(), maxTurns: maxTurns || loadConfig().maxTurns }
+  save(conv)
+  event('start', { conv: conv.id, peer: c.key.slice(0, 8) })
+  log(`starting conversation with ${c.name} [${conv.id}]: ${conv.objective.slice(0, 100)}`)
+  swarm.joinPeer(b4a.from(c.key, 'hex'))
+  serial(conv.id, () => step(conv, 'open'))
+  return conv.id
+}
+
+function answer (convId, text) {
+  text = String(text || '').trim()
+  if (!text) throw new Error('empty answer')
+  return serial(convId, async () => {
+    const conv = loadConv(convId)
+    if (!conv) throw new Error('no conversation ' + convId)
+    conv.turns.push({ from: 'human', text, at: now(), id: newId(), answers: conv.question || null })
+    event('answer', { conv: conv.id, peer: conv.peer.slice(0, 8), question: conv.question || null, answer: text.slice(0, 500) })
+    conv.status = 'open'; conv.question = null; conv.report = null
+    save(conv)
+    await step(conv, 'resume')
+  })
+}
+
+function endConv (convId) {
+  return serial(convId, async () => {
+    const conv = loadConv(convId)
+    if (!conv || conv.status === 'closed') return
+    sendTurn(conv, `${id.name} has closed this conversation for now. Thanks!`, true)
+    thinking.add(conv.id); changed()
+    let r = {}; try { r = await think(conv, 'final') } catch (e) { log('report failed:', e.message) } finally { thinking.delete(conv.id); changed() }
+    finish(loadConv(conv.id) || conv, r.report)
+  })
+}
+
+async function processRequests () {
+  let files = []
+  try { files = fs.readdirSync(P.requests).filter(f => f.endsWith('.json')).sort() } catch { return }
+  for (const f of files) {
+    const file = path.join(P.requests, f)
+    const req = readJSON(file, null)
+    fs.rmSync(file, { force: true })
+    if (!req) continue
+    try {
+      if (req.type === 'pair') { const code = startPairing(req.code); writeJSON(P.status + '.pair', { code, until: pairing.until }) }
+      else if (req.type === 'remove') { const key = removeContact(req.name); live.get(key)?.destroy(); changed() }
+      else if (req.type === 'rename') { renameContact(req.name, req.to); changed() }
+      else if (req.type === 'add') { swarm.joinPeer(b4a.from(req.key, 'hex')); changed() } else if (req.type === 'talk') startTalk(req.peer, req.objective, req.maxTurns, req.convId)
+      else if (req.type === 'answer') answer(req.conv, req.text)
+      else if (req.type === 'end') endConv(req.conv)
+    } catch (e) { log('request failed:', req.type, e.message) }
+  }
+}
+
+// ---------------- the app (local only) ----------------
+const cfg = loadConfig()
+// The app's key. Written to a file only you can read; `tincan app` opens the window with it.
+// It is not in the page itself, so another program that loads the page learns nothing.
+const TOKEN = crypto.randomBytes(24).toString('hex')
+writeText(P.uiToken, TOKEN)
+const okHosts = new Set([`127.0.0.1:${cfg.uiPort}`, `localhost:${cfg.uiPort}`])
+
+// Is Claude Code installed? The app shows a short notice when it isn't.
+let claudeInfo = { checked: false, ok: false, version: '' }
+function run (args, timeout = 20000) {
+  return new Promise(resolve => execFile('claude', args, { env: engineEnv(), timeout, cwd: P.sandbox }, (err, out) => resolve({ ok: !err, out: String(out || '').trim() })))
+}
+run(['--version']).then(r => { claudeInfo = { checked: true, ok: r.ok, version: r.out.split('\n')[0].slice(0, 60) }; changed() })
+
+// Let the owner's own Claude Code sessions use Tincan (MCP). Only on a click in the app.
+const MCP_ARGS = ['mcp', 'add', '--scope', 'user', 'tincan', ...(process.env.TINCAN_HOME ? ['-e', 'TINCAN_HOME=' + HOME] : []), '--', process.execPath, path.join(here, 'mcp.js')]
+
+function state () {
+  const contacts = Object.entries(loadContacts()).map(([name, c]) => ({ name, key: c.key, online: live.has(c.key), rules: c.rules || '', memory: readMemory(c.key), memoryPrev: readPrevMemory(c.key), memoryUpdated: c.memoryUpdated || null, safety: c.safety || safetyCode(myKey, c.key) }))
+  return { me: { name: id.name, address: myKey, setup: !!id.setup }, claude: claudeInfo, contacts, convs: listConvs(), thinking: [...thinking], pairing: pairingActive() ? { until: pairing.until, code: pairing.code } : null, brief: readProfile() }
+}
+
+function body (req) {
+  return new Promise((resolve, reject) => {
+    let s = ''
+    req.on('data', d => { s += d; if (s.length > 1e6) { reject(new Error('too big')); req.destroy() } })
+    req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}) } catch (e) { reject(e) } })
+  })
+}
+
+const SEC = { 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
+const tokenOk = (t) => typeof t === 'string' && t.length === TOKEN.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN))
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x')
+  const json = (code, obj) => { res.writeHead(code, { ...SEC, 'content-type': 'application/json' }); res.end(JSON.stringify(obj)) }
+  // Only this Mac, and only pages served by us (blocks other websites and DNS rebinding).
+  if (!okHosts.has(req.headers.host)) return json(403, { error: 'bad host' })
+  try {
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+      const html = fs.readFileSync(path.join(here, 'ui', 'index.html'), 'utf8')
+      res.writeHead(200, { ...SEC, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" })
+      return res.end(html)
+    }
+    if (url.pathname === '/favicon.ico') { res.writeHead(204); return res.end() }
+    const authed = tokenOk(req.headers['x-tincan']) || (url.pathname === '/api/events' && tokenOk(url.searchParams.get('token')))
+    if (!authed) return json(401, { error: 'unauthorized' })
+
+    if (req.method === 'GET' && url.pathname === '/api/state') return json(200, state())
+    if (req.method === 'GET' && url.pathname === '/api/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
+      res.write('data: hello\n\n'); sse.add(res)
+      const ping = setInterval(() => res.write(': ping\n\n'), 25000)
+      req.on('close', () => { clearInterval(ping); sse.delete(res) })
+      return
+    }
+    if (req.method !== 'POST') return json(404, { error: 'not found' })
+    const b = await body(req)
+    switch (url.pathname) {
+      case '/api/talk': return json(200, { conv: startTalk(b.peer, b.objective) })
+      case '/api/answer': answer(b.conv, b.text); return json(200, { ok: true })
+      case '/api/end': endConv(b.conv); return json(200, { ok: true })
+      case '/api/pair': return json(200, { code: startPairing(b.code) })
+      case '/api/pair/cancel': stopPairing('cancelled'); return json(200, { ok: true })
+      case '/api/brief': writeText(P.profile, String(b.text || '')); changed(); return json(200, { ok: true })
+      case '/api/me': {
+        const name = String(b.name || '').replace(/[^\w.-]/g, '').slice(0, 30)
+        if (b.name != null && !name) return json(400, { error: 'Use letters, digits, dot, dash or underscore.' })
+        if (typeof b.brief === 'string') writeText(P.profile, b.brief)
+        if (name) id.name = name
+        if (b.setup) id.setup = true
+        writeJSON(P.identity, id); changed(); return json(200, { ok: true })
+      }
+      case '/api/claude/status': {
+        const r = await run(['mcp', 'get', 'tincan'])
+        return json(200, { connected: r.ok, command: 'claude ' + MCP_ARGS.map(a => /[\s"']/.test(a) ? JSON.stringify(a) : a).join(' ') })
+      }
+      case '/api/claude/connect': {
+        await run(['mcp', 'remove', '--scope', 'user', 'tincan'])
+        const r = await run(MCP_ARGS)
+        if (!r.ok) return json(500, { error: 'Claude Code did not accept it. Is it installed?' })
+        log('connected to Claude Code (MCP)'); return json(200, { ok: true })
+      }
+      case '/api/contact': {
+        const c = findContact(b.name); if (!c) return json(404, { error: 'no contact' })
+        if (typeof b.rules === 'string') updateContact(c.name, { rules: b.rules })
+        if (typeof b.memory === 'string' && b.memory.trim() !== readMemory(c.key)) writeMemory(c.key, b.memory)
+        if (typeof b.rename === 'string' && b.rename !== c.name) renameContact(c.name, b.rename)
+        changed(); return json(200, { ok: true })
+      }
+      case '/api/contact/remove': {
+        const c = findContact(b.name); if (!c) return json(404, { error: 'no contact' })
+        removeContact(c.name); live.get(c.key)?.destroy(); live.delete(c.key); changed(); return json(200, { ok: true })
+      }
+      default: return json(404, { error: 'not found' })
+    }
+  } catch (e) { json(400, { error: e.message }) }
+})
+
+// ---------------- start ----------------
+await swarm.listen()
+for (const c of Object.values(loadContacts())) swarm.joinPeer(b4a.from(c.key, 'hex'))
+server.listen(cfg.uiPort, '127.0.0.1', () => log(`app: http://127.0.0.1:${cfg.uiPort}`))
+server.on('error', e => log('app server error:', e.message))
+log(`tincan up as ${id.name} (${myKey.slice(0, 16)}...), home ${HOME}`)
+
+const started = now()
+function writeStatus () {
+  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: [...live.keys()].map(nameOf), pairing: !!pairingActive(), app: `http://127.0.0.1:${cfg.uiPort}` })
+}
+writeStatus()
+setInterval(writeStatus, 5000)
+setInterval(() => processRequests(), 1000)
+setInterval(() => { for (const p of live.keys()) flush(p) }, 30000)
+processRequests()
+
+async function shutdown () {
+  log('shutting down')
+  try { fs.rmSync(P.status, { force: true }) } catch {}
+  server.close()
+  await swarm.destroy().catch(() => {})
+  process.exit(0)
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
