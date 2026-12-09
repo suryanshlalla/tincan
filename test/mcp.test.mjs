@@ -65,7 +65,7 @@ test('initialize negotiates the protocol version', async () => {
 test('tools/list describes every tool properly', async () => {
   const { result } = await c.request('tools/list', {})
   const names = result.tools.map(t => t.name).sort()
-  assert.deepEqual(names, ['answer', 'contacts', 'end', 'inbox', 'pair', 'setup', 'show', 'status', 'talk'])
+  assert.deepEqual(names, ['answer', 'contacts', 'end', 'inbox', 'list', 'pair', 'remove', 'setup', 'show', 'status', 'talk'])
   for (const t of result.tools) {
     assert.equal(t.inputSchema.type, 'object', t.name)
     assert.equal(t.inputSchema.additionalProperties, false, t.name)
@@ -86,6 +86,25 @@ test('JSON-RPC errors', async () => {
   assert.equal(added.length, 1, 'only the parse error gets a reply; notifications get none')
   assert.equal(added[0].error.code, -32700)
   assert.equal(added[0].id, null)
+})
+
+test('JSON-RPC batches get one array of replies', async () => {
+  const before = c.stray.length
+  c.raw(JSON.stringify([
+    { jsonrpc: '2.0', id: 'b1', method: 'ping' },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 'b2', method: 'nope' }
+  ]))
+  c.raw('[]')
+  await sleep(500)
+  const got = c.stray.slice(before)
+  assert.equal(got.length, 2)
+  const batch = got.find(Array.isArray)
+  assert.ok(batch, 'a batch is answered with one array')
+  assert.deepEqual(batch.map(r => r.id), ['b1', 'b2']) // the notification gets no reply
+  assert.deepEqual(batch[0].result, {})
+  assert.equal(batch[1].error.code, -32601)
+  assert.equal(got.find(m => !Array.isArray(m)).error.code, -32600) // an empty batch is invalid
 })
 
 test('before setup: tools explain what to do, nothing is created', async () => {
@@ -177,13 +196,44 @@ test('inbox, contacts, talk and show with no friends', async () => {
   assert.match((await c.call('show', { id: '../../etc' })).text, /must be a conversation id/)
   assert.match((await c.call('end', { id: 'last' })).text, /must be a conversation id/)
   assert.equal((await c.call('answer', { id: 'aaaaaaaaaaaa', answer: 'yes' })).isError, true)
+  assert.match((await c.call('remove', { contact: 'bob' })).text, /no contact bob/)
 })
 
-test('pair makes a 16-character code', async () => {
+test('pair makes a fresh 16-character code every time', async () => {
   const r = await c.call('pair')
   assert.equal(r.isError, false, r.text)
   assert.match(r.text, /Pairing code: [A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/)
+  const r2 = await c.call('pair')
+  const code = (t) => t.match(/[A-Z2-9]{4}(-[A-Z2-9]{4}){3}/)[0]
+  assert.notEqual(code(r2.text), code(r.text), 'a second call must not return the old code')
   assert.match((await c.call('pair', { code: 'not a code' })).text, /pairing code must be/)
+})
+
+test('list and show wait', async () => {
+  assert.equal((await c.call('list')).text, 'No conversations yet.')
+  assert.match((await c.call('list', { limit: 0 })).text, /whole number/)
+  const t0 = Date.now()
+  assert.equal((await c.call('show', { id: 'aaaaaaaaaaaa', wait_seconds: 5 })).isError, true)
+  assert.ok(Date.now() - t0 < 2000, 'an unknown conversation fails at once, without waiting')
+})
+
+test('the login launcher stays executable', () => {
+  const f = path.join(HOME, 'bin', 'tincan-daemon')
+  assert.ok(fs.existsSync(f))
+  // The daemon re-applies file permissions at every start (lockDown); the launcher must keep its exec bit.
+  assert.equal(fs.statSync(f).mode & 0o700, 0o700)
+  assert.match(fs.readFileSync(f, 'utf8'), /# version \d+\.\d+\.\d+/)
+})
+
+test('never-share guard blocks values, not refusals', async () => {
+  const { neverShareValues, leaksSecret } = await import('../lib/brain.js')
+  const brief = '## My agent must never share\n- My secret code word: ORANGE-WALRUS-77\n- Passwords, API keys, tokens\n- Server password "hunter2x"\n## My agent may agree to on its own\n- Nothing'
+  const v = neverShareValues(brief)
+  assert.equal(leaksSecret('The code word is orange-walrus-77', v), 'ORANGE-WALRUS-77')
+  assert.equal(leaksSecret('it is hunter2x', v), 'hunter2x')
+  assert.equal(leaksSecret("I can't share passwords, API keys, tokens.", v), null)
+  const { PROFILE_TEMPLATE } = await import('../lib/actions.js')
+  assert.deepEqual(neverShareValues(PROFILE_TEMPLATE), [])
 })
 
 test('a stale status file is not taken for a running daemon', async () => {
@@ -199,5 +249,5 @@ test('a stale status file is not taken for a running daemon', async () => {
 })
 
 test('stdout carries only protocol messages', () => {
-  for (const m of c.stray) assert.equal(m.jsonrpc, '2.0')
+  for (const m of c.stray.flat()) assert.equal(m.jsonrpc, '2.0')
 })

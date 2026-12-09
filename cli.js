@@ -35,6 +35,23 @@ const HELP = `tincan: let your agent talk to a friend's agent, Mac to Mac.
 
 function warnDaemon () { if (!daemonRunning()) console.log('Note: the daemon is not running. Start it with `tincan start` (or `tincan install`).') }
 
+// Open a URL or file with the system's opener. If that fails (no desktop, unknown platform),
+// print it so the user can open it themselves.
+async function openWith (cmd, args, shown) {
+  const { spawn } = await import('node:child_process')
+  const ok = await new Promise(resolve => {
+    const ch = spawn(cmd, args, { stdio: 'ignore', detached: true })
+    ch.on('error', () => resolve(false))
+    ch.on('spawn', () => { ch.unref(); resolve(true) })
+  })
+  console.log(ok ? 'Opening the app.' : `Open this in your browser: ${shown}`)
+}
+function openFile (url) {
+  if (process.platform === 'darwin') return openWith('open', [url], url)
+  if (process.platform === 'linux') return openWith('xdg-open', [url], url)
+  console.log(`Open this in your browser: ${url}`)
+}
+
 const LABEL = 'com.tincan.daemon'
 const PLIST = path.join(os.homedir(), 'Library/LaunchAgents', LABEL + '.plist')
 
@@ -102,11 +119,9 @@ try {
       const st = r.status
       let token = ''; try { token = fs.readFileSync(P.uiToken, 'utf8').trim() } catch {}
       const url = (st.app || 'http://127.0.0.1:4777') + '/#t=' + token
-      const { spawn } = await import('node:child_process')
       const chrome = '/Applications/Google Chrome.app'
-      if (fs.existsSync(chrome)) spawn('open', ['-na', chrome, '--args', `--app=${url}`, '--window-size=1080,760'], { stdio: 'ignore', detached: true }).unref()
-      else spawn('open', [url], { stdio: 'ignore', detached: true }).unref()
-      console.log('Opening the app')
+      if (process.platform === 'darwin' && fs.existsSync(chrome)) await openWith('open', ['-na', chrome, '--args', `--app=${url}`, '--window-size=1080,760'], url)
+      else await openFile(url)
       break
     }
     case 'answer': A.answer(args[0], args.slice(1).join(' ')); warnDaemon(); console.log('Sent to your agent.'); break
@@ -118,7 +133,7 @@ try {
     }
     case 'show': { const c = A.show(args[0]); console.log(c ? A.formatConv(c) : 'Not found.'); break }
     case 'status': console.log(JSON.stringify(A.status(), null, 2)); break
-    case 'brief': ensureDirs(); console.log(P.profile); (await import('node:child_process')).spawn('open', ['-t', P.profile]); break
+    case 'brief': ensureDirs(); console.log(P.profile); if (process.platform === 'darwin') await openWith('open', ['-t', P.profile], P.profile); break
     case 'install': {
       if (process.platform !== 'darwin') { console.log('Start at login is only available on macOS for now.'); break }
       if (!A.whoami()) { console.log('Set up first: tincan init <your-name>'); break }
@@ -128,7 +143,7 @@ try {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${LABEL}</string>
-  <key>ProgramArguments</key><array><string>${xml(LAUNCHER)}</string></array>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>${xml(LAUNCHER)}</string></array>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(daemonEnv().PATH)}</string><key>TINCAN_HOME</key><string>${xml(HOME)}</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

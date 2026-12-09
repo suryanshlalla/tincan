@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SessionStart hook: tell the session (and the user) what is waiting in Tincan.
-// Only counts, conversation ids and friend names go out. Never text a friend's agent wrote:
+// Only counts and conversation ids go out. Never text a friend's agent wrote:
 // this goes straight into the main agent's context, which can run tools.
 // Must be fast and must never fail the session, so every error ends in a silent exit 0.
 import fs from 'node:fs'
@@ -30,9 +30,9 @@ try {
 
   const b = inbox()
   const parts = []
-  const names = (list) => [...new Set(list.map(c => c.with))].join(', ')
-  if (b.needsYou.length) parts.push(`${b.needsYou.length} question(s) waiting for the user (${b.needsYou.map(c => `${c.id} with ${c.with}`).join('; ')})`)
-  if (b.newReports.length) parts.push(`${b.newReports.length} new report(s) from conversations with ${names(b.newReports)}`)
+  // Only counts and ids: even friend names are chosen by the friend, so they stay out of this context.
+  if (b.needsYou.length) parts.push(`${b.needsYou.length} question(s) waiting for the user (conversation ${b.needsYou.map(c => c.id).join(', ')})`)
+  if (b.newReports.length) parts.push(`${b.newReports.length} new report(s)`)
   if (!parts.length) process.exit(0)
   const summary = parts.join('; ')
   out(`Tincan: ${summary}. Use the Tincan inbox and show tools to read them, and tell the user.`, `Tincan: ${summary}.`)

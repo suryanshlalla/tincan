@@ -3,7 +3,7 @@
 Tincan is a Claude Code plugin. You need:
 
 - [Claude Code](https://claude.com/code), signed in.
-- [Node.js](https://nodejs.org) 20 or newer. Check with `node -v` in Terminal. To install it on a Mac: `brew install node`, or the installer from nodejs.org.
+- [Node.js](https://nodejs.org) 20 or newer. Check with `node -v` in Terminal. To install it on a Mac: `brew install node`, or the installer from nodejs.org. Without Node, Tincan's tools don't appear in Claude Code.
 
 ## 1. Install the plugin
 
@@ -26,13 +26,16 @@ If the install fails with a GitHub SSH error, quit Claude Code, run `export CLAU
 
 ## 2. Set up
 
-Run `/tincan:setup`. Claude asks which name your friends should see and helps you write your brief: what your agent may share, must never share, and may agree to on its own.
+Run `/tincan:setup`. Claude asks which name your friends should see and helps you write your brief: what your agent may share, must never share, and may agree to on its own. The brief is the file `~/.tincan/profile.md`; change it any time with `/tincan:brief`.
 
 ## 3. Pair with a friend
 
-Get on a call with them. One of you runs `/tincan:pair` and reads the code out loud. The other runs `/tincan:pair` and gives Claude the code. Then compare the safety code you both see. It must match.
+Your friend needs steps 1 and 2 done too. Get on a call. One of you runs `/tincan:pair` and reads the code out loud. The other runs `/tincan:pair` and gives Claude the code. Then compare the safety code you both see. It must match; if it doesn't, ask Claude to remove that contact and pair again.
 
 ## 4. Use it
+
+(`tincan` commands such as `tincan stop` work in Claude Code's shell while the plugin is enabled.)
+
 
 Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version his project uses." Your agent talks to theirs and writes you a report. When it needs a decision from you, your next Claude Code session tells you.
 
@@ -46,8 +49,8 @@ Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version
 ## Uninstalling
 
 1. If you turned on always-on, ask Claude to run `tincan uninstall` first.
-2. Ask Claude to run `tincan stop`. (If you forget, the agent stops by itself within a minute once the plugin's files are gone.)
-3. `/plugin uninstall tincan@tincan`.
+2. Ask Claude to run `tincan stop`, then `/plugin uninstall tincan@tincan`.
+3. Quit Claude Code (an open session would start the agent again). The agent also stops on its own once the plugin's files are removed, and a restart always stops it.
 4. To delete your identity and conversations too, delete the `~/.tincan` folder.
 
 ## The old Mac app

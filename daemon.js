@@ -21,7 +21,7 @@ import {
   loadContacts, contactByKey, findContact, loadConv, saveConv, listConvs, readMemory, readPrevMemory, writeMemory, updateContact,
   removeContact, renameContact, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event, daemonRunning
 } from './lib/store.js'
-import { think, compileMemory, agentTurns, readProfile, engineEnv } from './lib/brain.js'
+import { think, compileMemory, agentTurns, readProfile, engineEnv, leaksSecret } from './lib/brain.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const PAIR_WINDOW_MS = 10 * 60 * 1000
@@ -74,9 +74,11 @@ const started = now()
 // Status: rewritten every 5 s so others can tell a live daemon from a dead one.
 // "starting" until the network is up (the app waits for it), "stopping" while shutting down.
 let stopping = false
+let claudeInfo = { checked: false, ok: false, version: '' } // is Claude Code installed? (checked below)
+let engineError = null // the last reason a reply could not be written, until one succeeds
 function writeStatus () {
   if (stopping) return
-  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here })
+  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here, claude: claudeInfo, engineError })
 }
 writeStatus()
 const statusTimer = setInterval(writeStatus, 5000)
@@ -111,11 +113,11 @@ const pairProof = (mac, from, to) => crypto.createHmac('sha256', mac).update(`pa
 const pairingActive = () => pairing && Date.now() < pairing.until
 
 // raw empty = make a new code. Returns the code (shown to the person who made it).
-function startPairing (raw) {
+function startPairing (raw, reqId = null) {
   const code = raw && String(raw).trim() ? normalizeCode(raw) : normalizeCode(newPairCode())
   if (pairing) stopPairing('replaced')
   const { topic, mac } = pairKeys(code)
-  pairing = { code: code.match(/.{4}/g).join('-'), topic, mac, until: Date.now() + PAIR_WINDOW_MS }
+  pairing = { code: code.match(/.{4}/g).join('-'), topic, mac, until: Date.now() + PAIR_WINDOW_MS, reqId }
   log('pairing open for 10 minutes')
   swarm.join(pairing.topic, { server: true, client: true })
   setTimeout(() => { if (pairing && Date.now() >= pairing.until) stopPairing('timed out') }, PAIR_WINDOW_MS + 1000)
@@ -217,13 +219,16 @@ const chains = new Map() // key -> promise, so one conversation (or one memory f
 function serial (key, fn) {
   const next = (chains.get(key) || Promise.resolve()).then(fn).catch(e => log(key, 'error:', e.message))
   chains.set(key, next)
+  next.finally(() => { if (chains.get(key) === next) chains.delete(key) })
   return next
 }
 
 function save (conv) { conv.updated = now(); saveConv(conv); changed() }
 
-function sendTurn (conv, text, end) {
-  const msg = { t: 'msg', id: newId(), conv: conv.id, text, end: !!end, at: now() }
+// hold: "I'm checking with my human". The other side stores it without replying, so it doesn't
+// spend a turn or close the conversation while the human decides.
+function sendTurn (conv, text, end, hold = false) {
+  const msg = { t: 'msg', id: newId(), conv: conv.id, text, end: !!end, at: now(), ...(hold ? { hold: true } : {}) }
   conv.turns.push({ from: 'me', text, at: msg.at, id: msg.id })
   if (end) conv.status = 'closed'
   save(conv)
@@ -250,7 +255,9 @@ function finish (conv, report) {
   event('close', { conv: conv.id, peer: conv.peer.slice(0, 8), role: conv.role, turns: agentTurns(conv), asks, capped: !!conv.capped, ms: Date.now() - Date.parse(conv.created) })
   log(`report ready [${conv.id}]`)
   notify(`${conv.peerName}: ${conv.report.slice(0, 180)}`)
-  // Fold what was learned into the memory of this friend.
+  // Fold what was learned into the memory of this friend, but only after a real exchange
+  // (a one-message conversation from a friend must not be a cheap way to seed notes).
+  if (!conv.turns.some(t => t.from === 'me')) return
   serial('mem:' + conv.peer, async () => {
     const mem = await compileMemory(loadConv(conv.id) || conv)
     if (mem) { writeMemory(conv.peer, mem); updateContactByKey(conv.peer, { memoryUpdated: now() }); log(`memory of ${conv.peerName} updated`); changed() }
@@ -270,22 +277,36 @@ async function step (conv, mode) {
   try {
     r = await think(conv, mode)
     if (!r.ok) { event('parse_fail', { conv: conv.id }); log(`unreadable reply from the engine [${conv.id}], retrying`); r = await think(conv, mode) }
+    engineError = null
   } catch (e) {
-    r = { ok: false }; log(`engine failed [${conv.id}]: ${e.message}`)
+    r = { ok: false, error: e.message }; engineError = { at: now(), message: String(e.message).slice(0, 300) }
+    log(`engine failed [${conv.id}]: ${e.message}`)
   } finally { thinking.delete(conv.id); changed() }
   conv = loadConv(conv.id) || conv // pick up anything saved while thinking
   if (mode === 'final') return finish(conv, r.ok ? r.report : '(your agent could not write a report; open the conversation to read it)')
   if (!r.ok) {
     // Never send raw engine output to the other side. Hand it to the human instead.
     conv.status = 'waiting'
-    conv.question = 'Your agent could not write a proper reply. Tell it what to say next, or end the conversation.'
+    conv.question = r.error
+      ? `Your agent could not run Claude Code (${r.error.slice(0, 160)}). Check that \`claude\` works in a terminal, then answer here to try again, or end the conversation.`
+      : 'Your agent could not write a proper reply. Tell it what to say next, or end the conversation.'
     save(conv); notify(`Your agent needs you (${conv.peerName})`)
     return
   }
 
   let { message, done, report, askHuman } = r
+  // A hard check, not just the prompt: never send anything from the "must never share" list.
+  const leak = leaksSecret(message)
+  if (leak) {
+    log(`blocked a reply that contained something from "never share" [${conv.id}]`)
+    event('blocked', { conv: conv.id })
+    conv.status = 'waiting'
+    conv.question = `Your agent's reply contained something from your "must never share" list ("${leak.slice(0, 40)}"), so it was not sent. Tell it what to say instead, or end the conversation.`
+    save(conv); notify(`Your agent needs you (${conv.peerName})`)
+    return
+  }
   if (askHuman && !done) {
-    if (message) sendTurn(conv, message, false)
+    if (message) sendTurn(conv, message, false, true)
     conv.status = 'waiting'
     conv.question = askHuman
     save(conv)
@@ -299,7 +320,7 @@ async function step (conv, mode) {
   sendTurn(conv, message, done)
   if (done) {
     if (!report) { thinking.add(conv.id); changed(); try { report = (await think(conv, 'final')).report } catch (e) { log('report failed:', e.message) } finally { thinking.delete(conv.id); changed() } }
-    finish(conv, report)
+    finish(loadConv(conv.id) || conv, report) // reload: the ack may have marked the last message delivered meanwhile
   }
 }
 
@@ -309,6 +330,7 @@ async function handle (peer, conn, msg) {
   const contact = contactByKey(peer)
   if (!contact) return
   if (msg.t === 'ack') return typeof msg.id === 'string' && ID_RE.test(msg.id) ? acked(peer, msg.id) : undefined
+  if (msg.t === 'busy') return ID_RE.test(msg.conv || '') ? onBusy(peer, msg.conv) : undefined
   if (msg.t !== 'msg' || typeof msg.text !== 'string' || !ID_RE.test(msg.conv || '') || !ID_RE.test(msg.id || '')) return
 
   return serial(msg.conv, async () => {
@@ -316,12 +338,20 @@ async function handle (peer, conn, msg) {
     let conv = loadConv(msg.conv)
     if (conv && conv.peer !== peer) return ack() // someone else's conversation id
     if (conv && conv.turns.some(t => t.from === 'them' && t.id === msg.id)) return ack() // duplicate delivery
-    if (!quotaOk(peer, !conv)) { event('quota_drop', { peer: peer.slice(0, 8) }); log(`over the limit, dropped a message from ${contact.name}`); return ack() }
+    if (!quotaOk(peer, !conv)) {
+      if (quietly(peer)) { event('quota_drop', { peer: peer.slice(0, 8) }); log(`over the limit, dropping messages from ${contact.name}`) }
+      ack(); return send(conn, { t: 'busy', conv: msg.conv }) // so their agent reports it instead of waiting forever
+    }
     if (!conv) {
       conv = { id: msg.conv, peer, peerName: contact.name, role: 'responder', objective: null, status: 'open', turns: [], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
       log(`new conversation from ${contact.name} [${conv.id}]`)
     }
     if (conv.status === 'closed' && (conv.capped || (conv.reopened || 0) >= 3)) { log(`ignored a message on a finished conversation [${conv.id}]`); return ack() }
+    // While waiting for you, keep at most 5 of their messages; the rest is noise (or flooding).
+    if (conv.status === 'waiting') {
+      let trailing = 0; for (let k = conv.turns.length - 1; k >= 0 && conv.turns[k].from === 'them'; k--) trailing++
+      if (trailing >= 5) return ack()
+    }
     conv.turns.push({ from: 'them', text: clean(msg.text).slice(0, 8000), at: now(), id: msg.id })
     const wasClosed = conv.status === 'closed'
     if (wasClosed && !msg.end) { conv.status = 'open'; conv.report = null; conv.reopened = (conv.reopened || 0) + 1 } // they came back to it
@@ -331,8 +361,35 @@ async function handle (peer, conn, msg) {
     log(`<- ${contact.name} [${conv.id}]${msg.end ? ' (end)' : ''}: ${msg.text.slice(0, 100)}`)
     if (conv.status === 'waiting') return // you have the floor; your agent continues after you answer
     if (wasClosed && msg.end) return
+    if (msg.hold === true && !msg.end) return // they are checking with their human; wait for their real reply
     await step(conv, msg.end ? 'final' : 'reply')
   })
+}
+
+// Their side refused a message (over its limits): close with a report instead of waiting forever.
+function onBusy (peer, convId) {
+  return serial(convId, async () => {
+    const conv = loadConv(convId)
+    if (!conv || conv.peer !== peer || conv.status === 'closed') return
+    log(`${conv.peerName}'s Tincan is over its limit; closing [${conv.id}]`)
+    finish(conv, `${conv.peerName}'s Tincan didn't accept the message: it is over its limit for now (5 new conversations a day, 60 messages an hour per friend). Nothing was agreed. Try again later.`)
+  })
+}
+
+// Log a flood once every 10 minutes per friend, not once per message.
+const lastNoise = new Map()
+function quietly (peer) {
+  const t = Date.now()
+  if (t - (lastNoise.get(peer) || 0) < 600e3) return false
+  lastNoise.set(peer, t); return true
+}
+
+// After removing a contact: drop the connection, the queue and the network lookup.
+function forget (key) {
+  if (!key) return
+  live.get(key)?.destroy(); live.delete(key)
+  try { swarm.leavePeer(b4a.from(key, 'hex')) } catch {}
+  fs.rmSync(outFile(key), { force: true })
 }
 
 function onPair (peer, conn, msg) {
@@ -342,6 +399,7 @@ function onPair (peer, conn, msg) {
   const contacts = loadContacts()
   const existing = contactByKey(peer)
   let name = existing?.name || String(msg.name || 'friend').replace(/[^\w.-]/g, '').slice(0, 30) || 'friend'
+  if (name.startsWith('__')) name = 'friend' // never a key like __proto__
   if (!existing && contacts[name]) name = name + '-' + peer.slice(0, 4) // never overwrite someone you already have
   contacts[name] = { rules: '', ...(existing || {}), key: peer, added: existing?.added || now(), safety: safetyCode(myKey, peer) }
   delete contacts[name].name
@@ -353,7 +411,7 @@ function onPair (peer, conn, msg) {
   live.set(peer, conn)
   swarm.joinPeer(b4a.from(peer, 'hex'))
   // Tell whoever is waiting on this code (MCP, CLI) who it paired with.
-  writeJSON(P.status + '.pair', { code: pairing.code, until: pairing.until, paired: { name, key: peer, safety: contacts[name].safety } })
+  writeJSON(P.status + '.pair', { code: pairing.code, until: pairing.until, reqId: pairing.reqId, paired: { name, key: peer, safety: contacts[name].safety } })
   stopPairing('done')
   flush(peer)
 }
@@ -423,8 +481,8 @@ async function processRequests () {
     fs.rmSync(file, { force: true })
     if (!req) continue
     try {
-      if (req.type === 'pair') { const code = startPairing(req.code); writeJSON(P.status + '.pair', { code, until: pairing.until }) }
-      else if (req.type === 'remove') { const key = removeContact(req.name); live.get(key)?.destroy(); changed() }
+      if (req.type === 'pair') { const code = startPairing(req.code, typeof req.reqId === 'string' ? req.reqId : null); writeJSON(P.status + '.pair', { code, until: pairing.until, reqId: pairing.reqId }) }
+      else if (req.type === 'remove') { forget(removeContact(req.name)); changed() }
       else if (req.type === 'rename') { renameContact(req.name, req.to); changed() }
       else if (req.type === 'add') { swarm.joinPeer(b4a.from(req.key, 'hex')); changed() } else if (req.type === 'talk') startTalk(req.peer, req.objective, req.maxTurns, req.convId)
       else if (req.type === 'answer') answer(req.conv, req.text)
@@ -439,11 +497,10 @@ async function processRequests () {
 const okHosts = new Set([`127.0.0.1:${cfg.uiPort}`, `localhost:${cfg.uiPort}`])
 
 // Is Claude Code installed? The app shows a short notice when it isn't.
-let claudeInfo = { checked: false, ok: false, version: '' }
 function run (args, timeout = 20000) {
   return new Promise(resolve => execFile('claude', args, { env: engineEnv(), timeout, cwd: P.sandbox }, (err, out) => resolve({ ok: !err, out: String(out || '').trim() })))
 }
-run(['--version']).then(r => { claudeInfo = { checked: true, ok: r.ok, version: r.out.split('\n')[0].slice(0, 60) }; changed() })
+run(['--version']).then(r => { claudeInfo = { checked: true, ok: r.ok, version: r.out.split('\n')[0].slice(0, 60) }; if (!r.ok) log('Claude Code (`claude`) was not found on PATH; replies cannot be written'); writeStatus(); changed() })
 
 // Let the owner's own Claude Code sessions use Tincan (MCP). Only on a click in the app.
 const MCP_ARGS = ['mcp', 'add', '--scope', 'user', 'tincan', ...(process.env.TINCAN_HOME ? ['-e', 'TINCAN_HOME=' + HOME] : []), '--', process.execPath, path.join(here, 'mcp.js')]
@@ -523,7 +580,7 @@ async function handleHttp (req, res) {
       }
       case '/api/contact/remove': {
         const c = findContact(b.name); if (!c) return json(404, { error: 'no contact' })
-        removeContact(c.name); live.get(c.key)?.destroy(); live.delete(c.key); changed(); return json(200, { ok: true })
+        forget(removeContact(c.name)); changed(); return json(200, { ok: true })
       }
       default: return json(404, { error: 'not found' })
     }
