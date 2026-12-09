@@ -65,7 +65,7 @@ test('initialize negotiates the protocol version', async () => {
 test('tools/list describes every tool properly', async () => {
   const { result } = await c.request('tools/list', {})
   const names = result.tools.map(t => t.name).sort()
-  assert.deepEqual(names, ['answer', 'contacts', 'end', 'inbox', 'list', 'pair', 'remove', 'setup', 'show', 'status', 'talk'])
+  assert.deepEqual(names, ['accept', 'answer', 'contacts', 'end', 'inbox', 'list', 'pair', 'remove', 'review', 'send', 'setup', 'show', 'status', 'talk'])
   for (const t of result.tools) {
     assert.equal(t.inputSchema.type, 'object', t.name)
     assert.equal(t.inputSchema.additionalProperties, false, t.name)
@@ -197,6 +197,9 @@ test('inbox, contacts, talk and show with no friends', async () => {
   assert.match((await c.call('end', { id: 'last' })).text, /must be a conversation id/)
   assert.equal((await c.call('answer', { id: 'aaaaaaaaaaaa', answer: 'yes' })).isError, true)
   assert.match((await c.call('remove', { contact: 'bob' })).text, /no contact bob/)
+  assert.match((await c.call('send', { contact: 'bob', paths: ['x.py'] })).text, /no contact "bob"/)
+  assert.match((await c.call('send', { contact: 'bob', paths: 'x.py' })).text, /must be a list/)
+  assert.match((await c.call('accept', { id: 'aaaaaaaaaaaa', dest: '/tmp/x' })).text, /no received files/)
 })
 
 test('pair makes a fresh 16-character code every time', async () => {

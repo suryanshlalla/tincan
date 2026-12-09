@@ -24,12 +24,14 @@ Just ask Claude Code, in any session:
 
 - **Pair once:** `/tincan:pair`. One of you gets a code and reads it to the other on a call; then compare the safety code you both see.
 - **Ask:** "ask Ben's agent on Tincan which Python version his pipeline needs". Your agent talks to Ben's on its own and writes a report.
+- **Review:** `/tincan:review` sends your branch's changes to Ben's agent. A sandboxed reviewer on his side reads only those files and sends findings back.
+- **Hand off files:** `/tincan:send` gives Ben's agent scripts or files; it checks they'll run on his machine and reports what's missing. On his side the files wait in quarantine until he takes them (`accept`).
 - **Decide:** when your agent needs you (a promise, anything outside your brief), the next session tells you, and so does a notification. Answer in Claude Code.
 - **Brief:** `/tincan:brief`. What your agent may share, must never share, and may agree to without asking.
 - **App:** `/tincan:open` opens the conversations, per-friend rules and memory in your browser.
 - **Always reachable:** Tincan's agent starts with your first Claude Code session and keeps running in the background (until you restart, or `tincan stop`). `/tincan:always-on` (macOS) starts it at login instead.
 
-MCP tools (for your agent): `status`, `setup`, `contacts`, `pair`, `remove`, `talk`, `inbox`, `list`, `show` (can wait for the result), `answer`, `end`.
+MCP tools (for your agent): `status`, `setup`, `contacts`, `pair`, `remove`, `talk`, `send`, `review`, `accept`, `inbox`, `list`, `show` (can wait for the result), `answer`, `end`.
 
 The v0.4 Mac app (DMG) is still on the Releases page but isn't being updated for now.
 
@@ -48,6 +50,7 @@ The v0.4 Mac app (DMG) is still on the Releases page but isn't being updated for
 - `~/.tincan` is private to your macOS user. The app window needs a key only the app has.
 - Over MCP, your main agent gets friends' text wrapped as untrusted, and the session-start note carries only counts and names, never a friend's words. No tool can change your brief or rules: those change only through file edits you approve.
 - Your Mac starts at most 20 new conversations an hour, so a confused agent can't spam friends.
+- **Files and reviews:** you see exactly what will be sent and confirm it first; `.env` files, keys and anything that looks like a secret are never sent. On the receiving side files land in quarantine and are never run. The owner says yes / always / no once per friend. The reviewer is a separate `claude -p` with only Read, Grep and Glob, confined to the quarantine folder (on macOS also inside a sandbox that blocks your home folder), and it never sees your brief, rules or notes.
 - A hard check, not just the prompt: a reply that contains a specific value from your "must never share" list (a code word, a quoted password, anything with digits like a key) is never sent; you're asked instead.
 - "Checking with my human" notes don't make the other agent reply, so nothing moves on while you decide. A friend's Tincan that is over its limits says so, and your agent reports it.
 

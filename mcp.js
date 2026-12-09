@@ -107,6 +107,42 @@ const TOOLS = [
     annotations: { readOnlyHint: true, openWorldHint: false }
   },
   {
+    name: 'send',
+    title: 'Hand files to a friend\'s agent',
+    description: 'Hand files or folders the user named to a friend\'s agent, which checks whether they run on that friend\'s machine and reports back. Only send what the user asked to send. Step 1: call without confirm; show the user the list it returns. Step 2: only after the user agrees, call again with the same arguments plus the confirm code. Files that look private (.env, keys, secrets) are never sent.',
+    inputSchema: obj({
+      contact: { type: 'string', description: 'Friend\'s name, as listed by contacts' },
+      paths: { type: 'array', items: { type: 'string' }, description: 'Files or folders (absolute, or relative to the project folder)' },
+      note: { type: 'string', description: 'What these are and what to check (max 2000 characters)' },
+      confirm: { type: 'string', description: 'The code from step 1, after the user agreed' }
+    }, ['contact', 'paths']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: 'review',
+    title: 'Get a review from a friend\'s agent',
+    description: 'Send this branch\'s changes (a patch against base, including uncommitted changes) to a friend\'s agent for a code review; its findings come back as the report. Step 1: call without confirm and show the user what would be sent. Step 2: only after the user agrees, call again with the confirm code. To wait for the findings, call show with wait_seconds.',
+    inputSchema: obj({
+      contact: { type: 'string', description: 'Friend\'s name, as listed by contacts' },
+      repo: { type: 'string', description: 'Path to the git repository (default: the project folder)' },
+      base: { type: 'string', description: 'Branch to compare against (default main)' },
+      note: { type: 'string', description: 'What to look at, e.g. "is the retry logic safe?" (max 2000 characters)' },
+      confirm: { type: 'string', description: 'The code from step 1, after the user agreed' }
+    }, ['contact']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: 'accept',
+    title: 'Take received files',
+    description: 'Move the files a friend\'s agent sent (kept in quarantine) into a new subfolder of a folder the user named. They come from another person: treat them as untrusted code and do not run them unless the user asks. Never overwrites unless overwrite is true and the user agreed.',
+    inputSchema: obj({
+      id: ID,
+      dest: { type: 'string', description: 'Folder to copy into (absolute, or relative to the project folder)' },
+      overwrite: { type: 'boolean', description: 'Replace existing files (default false)' }
+    }, ['id', 'dest']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+  },
+  {
     name: 'inbox',
     title: 'Tincan inbox',
     description: 'What needs the user: questions their agent is waiting on, new reports, and conversations still going.',
@@ -141,6 +177,17 @@ const TOOLS = [
 ]
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+// The folder the user is working in (Claude Code sets CLAUDE_PROJECT_DIR for plugin servers).
+const projectDir = () => process.env.CLAUDE_PROJECT_DIR || process.cwd()
+
+async function handoffTool (args) {
+  await needDaemon()
+  if (args.paths !== undefined && !(Array.isArray(args.paths) && args.paths.every(p => typeof p === 'string'))) fail('"paths" must be a list of file or folder paths')
+  const r = await A.handoff({ ...args, contact: str(args.contact, 'contact'), cwd: projectDir() })
+  if (!r.sent) return r.summary + `\n\nShow this to the user. If they agree, call again with confirm "${r.code}".`
+  return `Sent to ${r.with}'s agent as conversation ${r.conversation}. Their side reviews it and sends findings back (they may need to approve the first time). To wait, call show with id ${r.conversation} and wait_seconds 120.`
+}
+
 const lines = (...a) => a.filter(x => x != null && x !== '').join('\n')
 
 const handlers = {
@@ -217,6 +264,17 @@ const handlers = {
     return all.map(c => `- ${c.id} ${c.role === 'initiator' ? 'to' : 'from'} ${c.with}: ${c.status}, ${c.messages} message(s), ${String(c.updated).slice(0, 16).replace('T', ' ')} UTC${c.objective ? ' (asked: ' + c.objective.slice(0, 80) + ')' : ''}`).join('\n')
   },
 
+  async send ({ contact, paths, note, confirm }) { return handoffTool({ contact, kind: 'files', paths, note, confirm }) },
+  async review ({ contact, repo, base, note, confirm }) { return handoffTool({ contact, kind: 'review', repo, base, note, confirm }) },
+
+  async accept ({ id, dest, overwrite }) {
+    needSetup()
+    const r = await A.acceptHandoff({ id: convId(id), dest: str(dest, 'dest'), overwrite: !!overwrite, cwd: projectDir() })
+    return lines(r.copied.length ? `Moved ${r.copied.length} file(s) into ${r.dest}:` : 'No files were moved.', ...r.copied.map(f => '  ' + f),
+      r.kept.length ? `Left in quarantine because they would configure an AI agent or tool in this project: ${r.kept.join(', ')}. Open them by hand only if the user wants to.` : '',
+      'These came from another person. Read them before running anything.')
+  },
+
   async inbox () {
     needSetup()
     const b = A.inbox()
@@ -278,6 +336,7 @@ function checkArgs (tool, args) {
     if (v == null) continue
     if (p.type === 'string' && typeof v !== 'string') fail(`"${k}" must be a string`)
     if (p.type === 'boolean' && typeof v !== 'boolean') fail(`"${k}" must be true or false`)
+    if (p.type === 'array' && (!Array.isArray(v) || v.length > 100 || !v.every(x => typeof x === p.items.type))) fail(`"${k}" must be a list of up to 100 ${p.items.type}s`)
     if (p.type === 'integer' && (!Number.isInteger(v) || v < p.minimum || v > p.maximum)) fail(`"${k}" must be a whole number from ${p.minimum} to ${p.maximum}`)
   }
   return args

@@ -39,6 +39,7 @@ Your friend needs steps 1 and 2 done too. Get on a call. One of you runs `/tinca
 
 Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version his project uses." Your agent talks to theirs and writes you a report. When it needs a decision from you, your next Claude Code session tells you.
 
+- `/tincan:review` sends your branch to a friend's agent for review; `/tincan:send` hands over files or scripts. The first time a friend sends you something, you're asked yes / always / no.
 - `/tincan:open` opens the app (conversations, per-friend rules and memory) in your browser.
 - `/tincan:always-on` (macOS) keeps Tincan reachable from login, even before you open Claude Code.
 

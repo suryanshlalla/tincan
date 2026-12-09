@@ -22,6 +22,9 @@ import {
   removeContact, renameContact, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event, daemonRunning
 } from './lib/store.js'
 import { think, compileMemory, agentTurns, readProfile, engineEnv, leaksSecret } from './lib/brain.js'
+import { createTransfers } from './lib/transfer.js'
+import { review as runReview } from './lib/worker.js'
+import { envCard } from './lib/envcard.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const PAIR_WINDOW_MS = 10 * 60 * 1000
@@ -146,16 +149,22 @@ const swarm = new Hyperswarm({
 
 const live = new Map() // peerKey -> connection
 
+// Returns false when the stream wants us to slow down (or the write failed).
 function send (conn, obj) {
-  try { conn.write(JSON.stringify(obj) + '\n') } catch (e) { log('send failed:', e.message) }
+  try { return conn.write(JSON.stringify(obj) + '\n') !== false } catch (e) { log('send failed:', e.message); return false }
 }
+
+// v3 adds file handoff ("xfer"). Older peers ignore the extra fields.
+const HELLO = { t: 'hello', v: 3, caps: ['xfer'] }
+const peerCaps = new Map() // peerKey -> capabilities from their hello (this connection)
 
 swarm.on('connection', (conn) => {
   const peer = b4a.toString(conn.remotePublicKey, 'hex')
   let buf = ''
   const dec = new StringDecoder('utf8')
   conn.on('error', () => {})
-  conn.on('close', () => { if (live.get(peer) === conn) { live.delete(peer); log('offline:', nameOf(peer)); changed() } })
+  conn.on('drain', () => { if (live.get(peer) === conn && peerCaps.get(peer)?.includes('xfer')) transfers.pump(peer) }) // the stream has room again: continue a handoff
+  conn.on('close', () => { if (live.get(peer) === conn) { live.delete(peer); peerCaps.delete(peer); log('offline:', nameOf(peer)); changed() } })
   conn.on('data', (d) => {
     buf += dec.write(d)
     let i
@@ -171,7 +180,7 @@ swarm.on('connection', (conn) => {
   })
 
   if (contactByKey(peer)) {
-    send(conn, { t: 'hello', v: 2 })
+    send(conn, HELLO)
     live.set(peer, conn)
     log('online:', nameOf(peer))
     flush(peer)
@@ -240,6 +249,7 @@ function sendTurn (conv, text, end, hold = false) {
 function finish (conv, report) {
   conv.status = 'closed'
   conv.question = null
+  conv.pending = null
   conv.report = report || '(no report)'
   save(conv)
   const file = path.join(P.reports, `${conv.created.slice(0, 10)}-${conv.peerName}-${conv.id}.md`)
@@ -325,10 +335,12 @@ async function step (conv, mode) {
 }
 
 async function handle (peer, conn, msg) {
-  if (msg.t === 'hello') return
   if (msg.t === 'pair') return onPair(peer, conn, msg)
   const contact = contactByKey(peer)
   if (!contact) return
+  if (msg.t === 'hello') return onHello(peer, contact, msg)
+  if (msg.t === 'xfer' || msg.t === 'chunk' || msg.t === 'xdone') return transfers.handle(peer, msg)
+  if (msg.t === 'xack') { await transfers.handle(peer, msg); return onXack(peer, msg.xfer) }
   if (msg.t === 'ack') return typeof msg.id === 'string' && ID_RE.test(msg.id) ? acked(peer, msg.id) : undefined
   if (msg.t === 'busy') return ID_RE.test(msg.conv || '') ? onBusy(peer, msg.conv) : undefined
   if (msg.t !== 'msg' || typeof msg.text !== 'string' || !ID_RE.test(msg.conv || '') || !ID_RE.test(msg.id || '')) return
@@ -361,9 +373,190 @@ async function handle (peer, conn, msg) {
     log(`<- ${contact.name} [${conv.id}]${msg.end ? ' (end)' : ''}: ${msg.text.slice(0, 100)}`)
     if (conv.status === 'waiting') return // you have the floor; your agent continues after you answer
     if (wasClosed && msg.end) return
+    // The answer to files we handed off: their findings are the report; no model run needed.
+    if (conv.kind && conv.role === 'initiator' && msg.end) {
+      return finish(conv, `${conv.peerName}'s side replied:\n\n${clean(msg.text).slice(0, 8000)}`)
+    }
     if (msg.hold === true && !msg.end) return // they are checking with their human; wait for their real reply
     await step(conv, msg.end ? 'final' : 'reply')
   })
+}
+
+// ---------------- handoffs: files and reviews (v0.6) ----------------
+// Sender: the MCP tool checked and confirmed the files; the daemon stages them, sends them when the
+// friend is online, and the friend's findings come back as the conversation's last message.
+// Receiver: files land in a quarantine folder. The owner says yes / always / no once per friend;
+// then a read-only reviewer (no brief, no memory, no tools beyond Read/Grep/Glob in that folder)
+// looks at them, and its findings go back.
+const transfers = createTransfers({
+  home: HOME,
+  send: (peer, obj) => { const c = live.get(peer); return c ? send(c, obj) : false },
+  log,
+  onReceived: (info) => onHandoff(info),
+  onFailed: (st) => { if (st.dir === 'out' && st.conv) serial(st.conv, async () => { const conv = loadConv(st.conv); if (conv && conv.status !== 'closed') finish(conv, `The files did not reach ${conv.peerName}: ${st.reason || 'failed'}.`) }) }
+})
+const KIND_LABEL = { review: 'a code review', files: 'a check that they run on your machine' }
+const kb = (n) => Math.max(1, Math.round(n / 1024)) + ' KB'
+
+function onHello (peer, contact, msg) {
+  const caps = Array.isArray(msg.caps) ? msg.caps.filter(c => typeof c === 'string').slice(0, 20) : []
+  const proto = Number.isInteger(msg.v) ? msg.v : 2
+  peerCaps.set(peer, caps)
+  if (contact.proto !== proto) updateContactByKey(peer, { proto })
+  if (caps.includes('xfer')) transfers.pump(peer, { restart: true }) // new connection: start unfinished handoffs from the top
+  else failOldPeerHandoffs(peer)
+}
+
+// A friend on an older Tincan can't receive files: say so instead of retrying for 14 days.
+function failOldPeerHandoffs (peer) {
+  for (const conv of listConvs()) {
+    if (conv.peer !== peer || conv.role !== 'initiator' || !conv.kind || conv.status === 'closed') continue
+    if (conv.turns.some(t => t.from === 'them')) continue
+    for (const a of conv.attachments || []) transfers.cancel(a.xfer, 'their Tincan is too old')
+    serial(conv.id, async () => finish(loadConv(conv.id) || conv, `${conv.peerName}'s Tincan is an older version that can't receive files. Ask ${conv.peerName} to run /plugin update tincan@tincan, then send again.`))
+  }
+}
+
+function startHandoff (req) {
+  const c = findContact(req.peer)
+  if (!c) throw new Error('no contact ' + req.peer)
+  const kind = req.kind === 'review' ? 'review' : 'files'
+  const note = String(req.note || '').trim().slice(0, 2000)
+  const convId = ID_RE.test(req.convId || '') ? req.convId : newId()
+  const xfer = transfers.stage({ peer: c.key, conv: convId, kind, note, files: req.files, patch: req.patch })
+  const st = transfers.status(xfer)
+  // The user approved these exact bytes; a file that changed since then is not sent.
+  if (Array.isArray(req.files)) {
+    const want = new Map(req.files.map(f => [f.rel, f.sha256]))
+    const changed = st.files.filter(f => want.get(f.path) !== f.sha256).map(f => f.path)
+    if (changed.length) { transfers.cancel(xfer, 'files changed after approval'); throw new Error('files changed after you approved them: ' + changed.join(', ')) }
+  }
+  const conv = {
+    id: convId, peer: c.key, peerName: c.name, role: 'initiator', kind, objective: note || (kind === 'review' ? 'Review these changes' : 'Check these files'),
+    status: 'open', created: now(), updated: now(), maxTurns: loadConfig().maxTurns, attachments: [{ xfer, dir: 'out', files: st.files.map(f => f.path), total: st.total }],
+    turns: [{ from: 'human', text: note || '(no note)', at: now(), id: newId() },
+      { from: 'me', text: `Handed over ${st.files.length} file(s), ${kb(st.total)}, for ${KIND_LABEL[kind]}.`, at: now(), id: newId() }]
+  }
+  save(conv)
+  event('handoff_out', { conv: conv.id, peer: c.key.slice(0, 8), kind, files: st.files.length, bytes: st.total })
+  log(`handing ${st.files.length} file(s) to ${c.name} for ${kind} [${conv.id}]`)
+  swarm.joinPeer(b4a.from(c.key, 'hex'))
+  if (peerCaps.get(c.key)?.includes('xfer')) transfers.pump(c.key)
+  return conv.id
+}
+
+// The friend's side confirmed (or refused) the files.
+function onXack (peer, xferId) {
+  const st = typeof xferId === 'string' && ID_RE.test(xferId) ? transfers.status(xferId) : null
+  if (!st || st.peer !== peer || !st.conv) return
+  return serial(st.conv, async () => {
+    const conv = loadConv(st.conv)
+    if (!conv || conv.status === 'closed') return
+    if (st.state === 'done') {
+      const at = conv.turns.findLast(t => t.from === 'me')
+      if (at && !at.delivered) { at.delivered = now(); save(conv) }
+    } else if (st.state === 'failed') {
+      finish(conv, `The files did not reach ${conv.peerName}: ${st.reason || 'refused'}.`)
+    }
+  })
+}
+
+// Returns false to refuse the files (the transfer then tells the sender), otherwise a promise.
+function onHandoff ({ peer, conv: convId, xfer, kind, note, dir, files }) {
+  const contact = contactByKey(peer)
+  if (!contact || !ID_RE.test(convId || '')) return false
+  // A handoff always starts its own conversation: never attach files to an existing chat or handoff.
+  if (loadConv(convId)) { log(`refused a handoff for an existing conversation [${convId}]`); return false }
+  return serial(convId, async () => {
+    if (loadConv(convId)) return log(`ignored a handoff for an existing conversation [${convId}]`)
+    const conv = { id: convId, peer, peerName: contact.name, role: 'responder', kind, objective: null, status: 'open', turns: [], attachments: [], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
+    const total = files.reduce((n, f) => n + (f.size || 0), 0)
+    conv.attachments.push({ xfer, kind, dir, files: files.map(f => f.path), total })
+    conv.turns.push({ from: 'them', text: `[${files.length} file(s), ${kb(total)}, for ${KIND_LABEL[kind] || kind}] ${clean(note).slice(0, 2000)}`, at: now(), id: newId() })
+    event('handoff_in', { conv: conv.id, peer: peer.slice(0, 8), kind, files: files.length, bytes: total })
+    log(`received ${files.length} file(s) from ${contact.name} for ${kind} [${conv.id}]`)
+    if (contact.allow?.[kind]) { save(conv); return reviewHandoff(conv) }
+    conv.status = 'waiting'
+    conv.pending = 'consent'
+    conv.question = `${contact.name}'s agent sent ${files.length} file(s) (${kb(total)}) for ${KIND_LABEL[kind] || kind}. Let your agent look at them? It reads only these files, with read-only tools and none of your private notes, and sends its findings back to ${contact.name}. Answer yes, always (for ${contact.name}), or no. The files stay in quarantine either way; nothing is run.`
+    save(conv)
+    notify(`${contact.name}'s agent sent files for ${kind === 'review' ? 'review' : 'a check'}`)
+  })
+}
+
+function onConsent (conv, text) {
+  // Only a plain yes / always / no counts. "ok, but don't" must not start a review.
+  const a = String(text).trim().toLowerCase().replace(/[.!]+$/, '')
+  const kind = conv.kind || 'files'
+  conv.turns.push({ from: 'human', text, at: now(), id: newId(), answers: conv.question || null })
+  if (a === 'always') {
+    const c = contactByKey(conv.peer); if (c) updateContact(c.name, { allow: { ...(c.allow || {}), [kind]: true } })
+  }
+  if (a === 'yes' || a === 'always') {
+    conv.status = 'open'; conv.pending = null; conv.question = null
+    save(conv)
+    return reviewHandoff(conv)
+  }
+  if (a === 'no') {
+    conv.pending = null; conv.question = null
+    for (const att of conv.attachments || []) transfers.discard(conv.peer, att.xfer) // declined files don't stay on disk
+    sendTurn(conv, `${id.name} decided not to review these files. Nothing was run.`, true)
+    return finish(loadConv(conv.id) || conv, `You declined ${conv.peerName}'s files. They were deleted; nothing was run.`)
+  }
+  conv.turns.pop()
+  conv.question = 'Please answer only yes, always or no. ' + (conv.question || '').replace(/^Please answer only yes, always or no\. /, '')
+  save(conv)
+}
+
+function formatFindings (r) {
+  const out = []
+  if (r.summary) out.push(r.summary)
+  if (r.findings?.length) out.push('', 'Findings:', ...r.findings.map((f, i) => `${i + 1}. [${f.severity}] ${f.file ? f.file + (f.line ? ':' + f.line : '') + ' ' : ''}${f.text}`))
+  if (r.questions?.length) out.push('', 'Questions:', ...r.questions.map(q => '- ' + q))
+  if (r.fitsEnvironment) out.push('', 'Environment: ' + r.fitsEnvironment)
+  return out.join('\n').slice(0, 7000)
+}
+
+async function reviewHandoff (conv) {
+  const att = conv.attachments?.at(-1)
+  if (!att) return
+  thinking.add(conv.id); changed()
+  let r
+  try {
+    r = await runReview({ dir: att.dir, kind: conv.kind || 'files', note: conv.turns.findLast(t => t.from === 'them')?.text || '', files: att.files, env: await envCard() })
+  } catch (e) { r = { ok: false, error: e.message } } finally { thinking.delete(conv.id); changed() }
+  conv = loadConv(conv.id) || conv
+  if (!r.ok) {
+    conv.status = 'waiting'; conv.pending = 'consent'
+    conv.question = `Your agent could not review ${conv.peerName}'s files (${String(r.error || 'unknown error').slice(0, 160)}). Answer yes to try again, or no to decline.`
+    save(conv); notify(`Your agent needs you (${conv.peerName})`)
+    return
+  }
+  const text = formatFindings(r)
+  const leak = leaksSecret(text)
+  if (leak) { // the reviewer has no secrets, but check anyway
+    conv.status = 'waiting'; conv.pending = 'consent'
+    conv.question = `The review contained something from your "must never share" list, so it was not sent. Answer yes to try again, or no to decline.`
+    save(conv); return
+  }
+  sendTurn(conv, text, true)
+  finish(loadConv(conv.id) || conv, `You reviewed ${conv.peerName}'s ${conv.kind === 'review' ? 'changes' : 'files'} and sent back:\n\n${text}`)
+}
+
+// After a restart: files that arrived but were never filed into a conversation (crash in between),
+// and reviews that were approved but never finished, pick up where they stopped.
+function recoverHandoffs () {
+  for (const rec of transfers.list()) {
+    if (rec.dir !== 'in' || rec.state !== 'done' || !rec.conv || loadConv(rec.conv)) continue
+    if (!rec.path || !fs.existsSync(rec.path)) continue
+    log(`recovering a received handoff [${rec.conv}]`)
+    onHandoff({ peer: rec.peer, conv: rec.conv, xfer: rec.id, kind: rec.kind, note: rec.note, dir: rec.path, files: rec.files })
+  }
+  for (const conv of listConvs()) {
+    if (conv.role !== 'responder' || !conv.kind || conv.status !== 'open' || conv.turns.some(t => t.from === 'me')) continue
+    log(`resuming an unfinished review [${conv.id}]`)
+    serial(conv.id, () => reviewHandoff(conv))
+  }
 }
 
 // Their side refused a message (over its limits): close with a report instead of waiting forever.
@@ -407,7 +600,7 @@ function onPair (peer, conn, msg) {
   log(`paired with ${name} (${peer.slice(0, 16)}...), safety code ${contacts[name].safety}`)
   notify(`Paired with ${name}'s agent. Safety code ${contacts[name].safety}`)
   event('paired', { peer: peer.slice(0, 8) })
-  send(conn, { t: 'hello', v: 2 })
+  send(conn, HELLO)
   live.set(peer, conn)
   swarm.joinPeer(b4a.from(peer, 'hex'))
   // Tell whoever is waiting on this code (MCP, CLI) who it paired with.
@@ -453,6 +646,7 @@ function answer (convId, text) {
     if (!conv) throw new Error('no conversation ' + convId)
     // Two sessions (or a double call) may answer the same question; only the first counts.
     if (conv.status !== 'waiting') { log(`ignored an answer: [${conv.id}] is not waiting`); return }
+    if (conv.pending === 'consent') return onConsent(conv, text)
     conv.turns.push({ from: 'human', text, at: now(), id: newId(), answers: conv.question || null })
     event('answer', { conv: conv.id, peer: conv.peer.slice(0, 8), question: conv.question || null, answer: text.slice(0, 500) })
     conv.status = 'open'; conv.question = null; conv.report = null
@@ -485,6 +679,7 @@ async function processRequests () {
       else if (req.type === 'remove') { forget(removeContact(req.name)); changed() }
       else if (req.type === 'rename') { renameContact(req.name, req.to); changed() }
       else if (req.type === 'add') { swarm.joinPeer(b4a.from(req.key, 'hex')); changed() } else if (req.type === 'talk') startTalk(req.peer, req.objective, req.maxTurns, req.convId)
+      else if (req.type === 'handoff') startHandoff(req)
       else if (req.type === 'answer') answer(req.conv, req.text)
       else if (req.type === 'end') endConv(req.conv)
     } catch (e) { log('request failed:', req.type, e.message) }
@@ -594,8 +789,10 @@ ready = true
 log(`tincan ${VERSION} up as ${id.name} (${myKey.slice(0, 16)}...), home ${HOME}, app http://127.0.0.1:${cfg.uiPort}`)
 
 writeStatus()
+recoverHandoffs()
 setInterval(() => processRequests(), 1000)
-setInterval(() => { for (const p of live.keys()) flush(p) }, 30000)
+setInterval(() => { for (const p of live.keys()) { flush(p); if (peerCaps.get(p)?.includes('xfer')) transfers.pump(p) } }, 30000)
+setInterval(() => { try { transfers.cleanup() } catch (e) { log('cleanup failed:', e.message) } }, 15 * 60e3) // also frees quota held by stalled transfers
 processRequests()
 
 // If the plugin was uninstalled (or updated and the old copy removed), stop.

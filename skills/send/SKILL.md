@@ -1,0 +1,15 @@
+---
+name: send
+description: Hand files or scripts to a friend's agent through Tincan, so it checks they run on the friend's machine and reports back. Use when the user wants to send code, scripts or files to a friend.
+---
+
+# Hand files to a friend's agent
+
+1. Find the friend's name with the Tincan `contacts` tool. If they aren't a contact yet, suggest `/tincan:pair`.
+2. Collect the exact files or folders the user wants to send. Never add files they didn't name.
+3. Call the Tincan `send` tool with `contact`, `paths` and a short `note` (what the files are, what to check). Don't pass `confirm` yet.
+4. Show the user the list it returns, including anything it skipped because it looked private (it never sends `.env` files, keys or secrets). Ask them to confirm.
+5. Only if they agree, call `send` again with the same arguments plus `confirm` set to the code from step 3.
+6. The friend's agent checks the files against the friend's machine (runtime versions) and reports what's missing. To wait, call `show` with the conversation id and `wait_seconds: 120`.
+
+**Receiving files:** when a friend sends files, the user is asked once whether their agent may look at them (yes / always / no, answered with the `answer` tool). The files stay in quarantine; nothing is run. To use them, call `accept` with the conversation id and a folder the user names.

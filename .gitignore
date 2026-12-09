@@ -12,3 +12,4 @@ node_modules/
 # local-only notes and hooks
 CLAUDE.local.md
 .claude/settings.local.json
+.private/
