@@ -2,17 +2,17 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { fileURLToPath } from 'node:url'
 import * as A from './lib/actions.js'
 import { P, HOME, daemonRunning, loadContacts, ensureDirs, readJSON } from './lib/store.js'
+import { ensureDaemon, stopDaemon, writeLauncher, daemonEnv, LAUNCHER } from './lib/runtime.js'
 
-const here = path.dirname(fileURLToPath(import.meta.url))
 const [cmd, ...args] = process.argv.slice(2)
 
 const HELP = `tincan: let your agent talk to a friend's agent, Mac to Mac.
 
   tincan init <your-name>          create your agent's address (once)
   tincan start                     run the daemon in this window (or: install)
+  tincan stop                      stop the background daemon
   tincan install | uninstall       run the daemon in the background at login (launchd)
   tincan whoami                    show your agent's address
   tincan pair                      make a pairing code; read it to your friend (valid 10 min)
@@ -48,6 +48,11 @@ try {
     case 'start':
       await import('./daemon.js')
       break
+    case 'stop': {
+      const st = daemonRunning(); if (!st) { console.log('Not running.'); break }
+      console.log(await stopDaemon(st) ? 'Stopped.' : `Still running (pid ${st.pid}).`)
+      break
+    }
     case 'whoami': {
       const r = A.whoami(); if (!r) { console.log('Not set up. Run: tincan init <your-name>'); break }
       console.log(`${r.name}\n${r.address}\ndaemon: ${r.daemon ? 'running' : 'stopped'}`)
@@ -81,7 +86,7 @@ try {
     case 'rename': A.renameContact(args[0], args[1]); warnDaemon(); console.log(`Renamed ${args[0]} to ${args[1]}.`); break
     case 'stats': console.log(JSON.stringify(A.stats(), null, 2)); break
     case 'contacts': {
-      const cs = A.contacts(); if (!cs.length) console.log('No contacts yet. Pair first: tincan pair "three secret words"')
+      const cs = A.contacts(); if (!cs.length) console.log('No contacts yet. Pair first: tincan pair')
       for (const c of cs) console.log(`${c.online ? '●' : '○'} ${c.name.padEnd(16)} ${c.address.slice(0, 16)}...`)
       break
     }
@@ -93,7 +98,8 @@ try {
       break
     }
     case 'app': {
-      const st = daemonRunning(); if (!st) { console.log('Start the daemon first: tincan start (or install)'); break }
+      const r = await ensureDaemon(); if (!r.ok) { console.log(`The agent is not running: ${r.reason}`); process.exitCode = 1; break }
+      const st = r.status
       let token = ''; try { token = fs.readFileSync(P.uiToken, 'utf8').trim() } catch {}
       const url = (st.app || 'http://127.0.0.1:4777') + '/#t=' + token
       const { spawn } = await import('node:child_process')
@@ -114,17 +120,24 @@ try {
     case 'status': console.log(JSON.stringify(A.status(), null, 2)); break
     case 'brief': ensureDirs(); console.log(P.profile); (await import('node:child_process')).spawn('open', ['-t', P.profile]); break
     case 'install': {
+      if (process.platform !== 'darwin') { console.log('Start at login is only available on macOS for now.'); break }
+      if (!A.whoami()) { console.log('Set up first: tincan init <your-name>'); break }
+      writeLauncher() // a stable path: plugin updates move the code, the launcher follows them
+      const xml = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${LABEL}</string>
-  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>${path.join(here, 'daemon.js')}</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${process.env.PATH}</string><key>TINCAN_HOME</key><string>${HOME}</string></dict>
-  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>${path.join(HOME, 'daemon.out')}</string>
-  <key>StandardErrorPath</key><string>${path.join(HOME, 'daemon.err')}</string>
+  <key>ProgramArguments</key><array><string>${xml(LAUNCHER)}</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(daemonEnv().PATH)}</string><key>TINCAN_HOME</key><string>${xml(HOME)}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>${xml(path.join(HOME, 'agent.out'))}</string>
+  <key>StandardErrorPath</key><string>${xml(path.join(HOME, 'agent.out'))}</string>
 </dict></plist>`
-      fs.writeFileSync(PLIST, plist)
+      fs.mkdirSync(path.dirname(PLIST), { recursive: true })
+      fs.writeFileSync(PLIST, plist, { mode: 0o644 })
       const { execFileSync } = await import('node:child_process')
       try { execFileSync('launchctl', ['bootout', `gui/${process.getuid()}`, PLIST], { stdio: 'ignore' }) } catch {}
       execFileSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, PLIST])

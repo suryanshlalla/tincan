@@ -19,7 +19,7 @@ import b4a from 'b4a'
 import {
   P, HOME, lockDown, readJSON, writeJSON, writeText, newId, now, loadIdentity, loadConfig,
   loadContacts, contactByKey, findContact, loadConv, saveConv, listConvs, readMemory, readPrevMemory, writeMemory, updateContact,
-  removeContact, renameContact, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event
+  removeContact, renameContact, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event, daemonRunning
 } from './lib/store.js'
 import { think, compileMemory, agentTurns, readProfile, engineEnv } from './lib/brain.js'
 
@@ -34,10 +34,61 @@ lockDown()
 const id = loadIdentity()
 if (!id) { console.error('No identity yet. Run: tincan init <your-name>'); process.exit(1) }
 const myKey = id.publicKey
+const VERSION = JSON.parse(fs.readFileSync(path.join(here, 'package.json'), 'utf8')).version
 
+const cfg = loadConfig()
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+// ---------------- one daemon per home ----------------
+// Several Claude Code sessions (and the Mac app) may each start a daemon. Two with the same key
+// would fight over the network and the files. The app's port is the lock: the OS lets only one
+// process listen on it, and frees it when that process dies, so a crash can never leave it stuck.
+// Requests that arrive before start-up finishes get 503.
+let ready = false
+const server = http.createServer((req, res) => {
+  if (!ready) { res.writeHead(503); return res.end() }
+  handleHttp(req, res)
+})
+for (let attempt = 0; ; attempt++) {
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(cfg.uiPort, '127.0.0.1', () => { server.off('error', reject); resolve() })
+    })
+    break
+  } catch (e) {
+    if (e.code !== 'EADDRINUSE') throw e
+    const other = daemonRunning()
+    if (other && other.pid !== process.pid) { console.log(`tincan is already running (pid ${other.pid})`); process.exit(0) }
+    // Maybe a daemon that is shutting down or still starting. Wait for it, up to 20 s.
+    if (attempt >= 40) { console.error(`Port ${cfg.uiPort} is in use by another program. Set "uiPort" in ${P.config}.`); process.exit(1) }
+    await sleep(500)
+  }
+}
+server.on('error', e => log('app server error:', e.message))
+// The app's key goes to disk before status.json: whoever sees our status (the Mac app,
+// `tincan app`) reads the key next and must get this run's key, not the last one.
+const TOKEN = crypto.randomBytes(24).toString('hex')
+writeText(P.uiToken, TOKEN)
+const started = now()
+// Status: rewritten every 5 s so others can tell a live daemon from a dead one.
+// "starting" until the network is up (the app waits for it), "stopping" while shutting down.
+let stopping = false
+function writeStatus () {
+  if (stopping) return
+  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here })
+}
+writeStatus()
+const statusTimer = setInterval(writeStatus, 5000)
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
+
+// The log file is the record; stdout only matters when someone runs the daemon in a terminal.
+// Keep the log from growing forever: one previous copy of up to 5 MB.
+try { if (fs.statSync(P.log).size > 5e6) fs.renameSync(P.log, P.log + '.1') } catch {}
 function log (...a) {
   const line = `${now()} ${clean(a.join(' '))}`
-  console.log(line)
+  if (process.stdout.isTTY) console.log(line)
   try { fs.appendFileSync(P.log, line + '\n', { mode: 0o600 }) } catch {}
 }
 
@@ -301,6 +352,8 @@ function onPair (peer, conn, msg) {
   send(conn, { t: 'hello', v: 2 })
   live.set(peer, conn)
   swarm.joinPeer(b4a.from(peer, 'hex'))
+  // Tell whoever is waiting on this code (MCP, CLI) who it paired with.
+  writeJSON(P.status + '.pair', { code: pairing.code, until: pairing.until, paired: { name, key: peer, safety: contacts[name].safety } })
   stopPairing('done')
   flush(peer)
 }
@@ -340,6 +393,8 @@ function answer (convId, text) {
   return serial(convId, async () => {
     const conv = loadConv(convId)
     if (!conv) throw new Error('no conversation ' + convId)
+    // Two sessions (or a double call) may answer the same question; only the first counts.
+    if (conv.status !== 'waiting') { log(`ignored an answer: [${conv.id}] is not waiting`); return }
     conv.turns.push({ from: 'human', text, at: now(), id: newId(), answers: conv.question || null })
     event('answer', { conv: conv.id, peer: conv.peer.slice(0, 8), question: conv.question || null, answer: text.slice(0, 500) })
     conv.status = 'open'; conv.question = null; conv.report = null
@@ -379,11 +434,8 @@ async function processRequests () {
 }
 
 // ---------------- the app (local only) ----------------
-const cfg = loadConfig()
-// The app's key. Written to a file only you can read; `tincan app` opens the window with it.
-// It is not in the page itself, so another program that loads the page learns nothing.
-const TOKEN = crypto.randomBytes(24).toString('hex')
-writeText(P.uiToken, TOKEN)
+// The app's key (TOKEN, written at start-up to a file only you can read) is passed to the
+// window in the URL fragment, never in the page itself, so another program that loads the page learns nothing.
 const okHosts = new Set([`127.0.0.1:${cfg.uiPort}`, `localhost:${cfg.uiPort}`])
 
 // Is Claude Code installed? The app shows a short notice when it isn't.
@@ -412,7 +464,7 @@ function body (req) {
 const SEC = { 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const tokenOk = (t) => typeof t === 'string' && t.length === TOKEN.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN))
 
-const server = http.createServer(async (req, res) => {
+async function handleHttp (req, res) {
   const url = new URL(req.url, 'http://x')
   const json = (code, obj) => { res.writeHead(code, { ...SEC, 'content-type': 'application/json' }); res.end(JSON.stringify(obj)) }
   // Only this Mac, and only pages served by us (blocks other websites and DNS rebinding).
@@ -476,31 +528,32 @@ const server = http.createServer(async (req, res) => {
       default: return json(404, { error: 'not found' })
     }
   } catch (e) { json(400, { error: e.message }) }
-})
+}
 
 // ---------------- start ----------------
 await swarm.listen()
 for (const c of Object.values(loadContacts())) swarm.joinPeer(b4a.from(c.key, 'hex'))
-server.listen(cfg.uiPort, '127.0.0.1', () => log(`app: http://127.0.0.1:${cfg.uiPort}`))
-server.on('error', e => log('app server error:', e.message))
-log(`tincan up as ${id.name} (${myKey.slice(0, 16)}...), home ${HOME}`)
+ready = true
+log(`tincan ${VERSION} up as ${id.name} (${myKey.slice(0, 16)}...), home ${HOME}, app http://127.0.0.1:${cfg.uiPort}`)
 
-const started = now()
-function writeStatus () {
-  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: [...live.keys()].map(nameOf), pairing: !!pairingActive(), app: `http://127.0.0.1:${cfg.uiPort}` })
-}
 writeStatus()
-setInterval(writeStatus, 5000)
 setInterval(() => processRequests(), 1000)
 setInterval(() => { for (const p of live.keys()) flush(p) }, 30000)
 processRequests()
 
+// If the plugin was uninstalled (or updated and the old copy removed), stop.
+setInterval(() => { if (!fs.existsSync(path.join(here, 'daemon.js'))) { log('my code folder is gone; stopping'); shutdown() } }, 60000)
+
+// The port stays held until the process exits. status.json says "stopping" at once, so a new
+// daemon knows to wait for the port instead of giving up, and is removed just before exit.
 async function shutdown () {
+  if (stopping) return
+  stopping = true
+  clearInterval(statusTimer)
+  try { writeJSON(P.status, { ...readJSON(P.status, {}), pid: process.pid, updated: now(), stopping: true }) } catch {}
   log('shutting down')
-  try { fs.rmSync(P.status, { force: true }) } catch {}
-  server.close()
-  await swarm.destroy().catch(() => {})
-  process.exit(0)
+  const bye = () => { try { fs.rmSync(P.status, { force: true }) } catch {} ; process.exit(0) }
+  setTimeout(bye, 5000).unref()
+  await swarm.destroy().catch(() => {}) // initialised before the first await, so always set here
+  bye()
 }
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)

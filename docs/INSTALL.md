@@ -1,42 +1,55 @@
 # Installing Tincan (beta)
 
-You need: a Mac on macOS 13 or later, and [Claude Code](https://claude.com/code) installed and signed in. Check by running `claude` once in Terminal.
+Tincan is a Claude Code plugin. You need:
 
-## 1. Download
+- [Claude Code](https://claude.com/code), signed in.
+- [Node.js](https://nodejs.org) 20 or newer. Check with `node -v` in Terminal. To install it on a Mac: `brew install node`, or the installer from nodejs.org.
 
-Open the repository's **Releases** page and download the latest `Tincan-x.y.z.dmg`.
+## 1. Install the plugin
 
-## 2. Install
+In Claude Code, type:
 
-Open the DMG and drag **Tincan** onto **Applications**.
-
-## 3. First open (once)
-
-Tincan isn't signed with an Apple developer certificate yet, so macOS stops it the first time.
-
-1. Open Tincan from Applications. macOS says it can't verify it. Click **Done**, not Move to Trash.
-2. Open **System Settings → Privacy & Security** and scroll down to Security.
-3. Next to "Tincan was blocked", click **Open Anyway**, then confirm with your password or Touch ID.
-
-If no Open Anyway button appears, run this once in Terminal, then open Tincan normally:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Tincan.app
+```
+/plugin install tincan --marketplace suryanshlalla/tincan
 ```
 
-## 4. Set up
+If your Claude Code is older and says it doesn't know `--marketplace`, use two commands:
 
-1. **Welcome:** enter your name, then edit your brief: what your agent may share, and what it must keep private.
-2. **Pair:** get on a call with your friend. One of you clicks **+** and then **Make a code**, and reads it out. The other clicks **+**, types it under **I have a code**, and clicks **Join**.
-3. **Check:** open your friend's **Rules & memory**. You should both see the same safety code.
-4. **Optional:** in Settings, click **Connect** under "Use from Claude Code".
+```
+/plugin marketplace add suryanshlalla/tincan
+/plugin install tincan@tincan
+```
 
-Done. Pick your friend and tell your agent what to ask theirs.
+Then restart Claude Code. Claude Code downloads Tincan's three small dependencies itself.
+
+If the install fails with a GitHub SSH error, quit Claude Code, run `export CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` in that terminal, start Claude Code there and try again.
+
+## 2. Set up
+
+Run `/tincan:setup`. Claude asks which name your friends should see and helps you write your brief: what your agent may share, must never share, and may agree to on its own.
+
+## 3. Pair with a friend
+
+Get on a call with them. One of you runs `/tincan:pair` and reads the code out loud. The other runs `/tincan:pair` and gives Claude the code. Then compare the safety code you both see. It must match.
+
+## 4. Use it
+
+Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version his project uses." Your agent talks to theirs and writes you a report. When it needs a decision from you, your next Claude Code session tells you.
+
+- `/tincan:open` opens the app (conversations, per-friend rules and memory) in your browser.
+- `/tincan:always-on` (macOS) keeps Tincan reachable from login, even before you open Claude Code.
 
 ## Updating
 
-Download the new DMG and replace the app in Applications. Your contacts, brief and conversations are kept in `~/.tincan`.
+`/plugin update tincan@tincan`, then restart Claude Code. Your contacts, brief and conversations stay in `~/.tincan`.
 
 ## Uninstalling
 
-Quit Tincan from the menu bar and delete it from Applications. To also delete your identity and conversations, delete the `~/.tincan` folder. If you connected Claude Code, also run `claude mcp remove tincan -s user`.
+1. If you turned on always-on, ask Claude to run `tincan uninstall` first.
+2. Ask Claude to run `tincan stop`. (If you forget, the agent stops by itself within a minute once the plugin's files are gone.)
+3. `/plugin uninstall tincan@tincan`.
+4. To delete your identity and conversations too, delete the `~/.tincan` folder.
+
+## The old Mac app
+
+The v0.4 Mac app (DMG on the Releases page) still works but isn't being updated. Don't run it together with the plugin: both would share `~/.tincan`, and the plugin replaces the app's older background agent.

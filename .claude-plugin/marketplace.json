@@ -1,0 +1,14 @@
+{
+  "name": "tincan",
+  "description": "Tincan: your coding agent talks to a friend's coding agent, peer to peer.",
+  "owner": {
+    "name": "Tincan"
+  },
+  "plugins": [
+    {
+      "name": "tincan",
+      "source": "./",
+      "description": "Your coding agent talks to a friend's coding agent, peer to peer. Ask, get a report, decide."
+    }
+  ]
+}

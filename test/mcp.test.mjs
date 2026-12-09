@@ -1,0 +1,203 @@
+// MCP server tests: protocol behaviour, argument checks, setup, and the single-daemon lock.
+// Runs against a throwaway home (TINCAN_HOME), never ~/.tincan. Needs network for the daemon.
+//   node --test test/mcp.test.mjs
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import readline from 'node:readline'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-mcp-test-'))
+const PORT = 20000 + Math.floor(Math.random() * 20000)
+fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ uiPort: PORT, notify: false }))
+const env = { ...process.env, TINCAN_HOME: HOME }
+
+// A minimal MCP client over stdio.
+function client () {
+  const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const pending = new Map(); const stray = []
+  let next = 1
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const m = JSON.parse(line) // any non-JSON on stdout is a bug and fails the test here
+    if (pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id) } else stray.push(m)
+  })
+  const raw = (text) => child.stdin.write(text + '\n')
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = next++
+    const timer = setTimeout(() => reject(new Error('timeout: ' + method)), 60000)
+    pending.set(id, (m) => { clearTimeout(timer); resolve(m) })
+    raw(JSON.stringify({ jsonrpc: '2.0', id, method, params }))
+  })
+  const call = async (name, args = {}) => {
+    const m = await request('tools/call', { name, arguments: args })
+    assert.ok(m.result, 'expected a result for ' + name + ': ' + JSON.stringify(m))
+    return { text: m.result.content.map(c => c.text).join('\n'), isError: !!m.result.isError }
+  }
+  return { child, raw, request, call, stray, close: () => child.kill() }
+}
+
+const status = () => { try { return JSON.parse(fs.readFileSync(path.join(HOME, 'status.json'), 'utf8')) } catch { return null } }
+const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+const c = client()
+after(async () => {
+  c.close()
+  const st = status()
+  if (st?.pid) { try { process.kill(st.pid, 'SIGTERM') } catch {} ; for (let i = 0; i < 40 && alive(st.pid); i++) await sleep(100) }
+  fs.rmSync(HOME, { recursive: true, force: true })
+})
+
+test('initialize negotiates the protocol version', async () => {
+  const a = await c.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })
+  assert.equal(a.result.protocolVersion, '2025-06-18')
+  assert.ok(a.result.capabilities.tools)
+  assert.equal(a.result.serverInfo.name, 'tincan')
+  const b = await c.request('initialize', { protocolVersion: '1999-01-01' })
+  assert.equal(b.result.protocolVersion, '2025-11-25')
+  c.raw(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }))
+})
+
+test('tools/list describes every tool properly', async () => {
+  const { result } = await c.request('tools/list', {})
+  const names = result.tools.map(t => t.name).sort()
+  assert.deepEqual(names, ['answer', 'contacts', 'end', 'inbox', 'pair', 'setup', 'show', 'status', 'talk'])
+  for (const t of result.tools) {
+    assert.equal(t.inputSchema.type, 'object', t.name)
+    assert.equal(t.inputSchema.additionalProperties, false, t.name)
+    assert.ok(t.description.length > 30, t.name)
+    assert.equal(typeof t.annotations.readOnlyHint, 'boolean', t.name)
+  }
+})
+
+test('JSON-RPC errors', async () => {
+  assert.equal((await c.request('nope/nope', {})).error.code, -32601)
+  assert.equal((await c.request('tools/call', { name: 'nope' })).error.code, -32602)
+  assert.deepEqual((await c.request('ping', {})).result, {})
+  const before = c.stray.length
+  c.raw('{not json')
+  c.raw(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: {} }))
+  await sleep(300)
+  const added = c.stray.slice(before)
+  assert.equal(added.length, 1, 'only the parse error gets a reply; notifications get none')
+  assert.equal(added[0].error.code, -32700)
+  assert.equal(added[0].id, null)
+})
+
+test('before setup: tools explain what to do, nothing is created', async () => {
+  const s = await c.call('status')
+  assert.equal(s.isError, false)
+  assert.match(s.text, /not set up/)
+  const t = await c.call('talk', { contact: 'bob', objective: 'hi' })
+  assert.equal(t.isError, true)
+  assert.match(t.text, /setup/)
+  assert.equal(fs.existsSync(path.join(HOME, 'identity.json')), false)
+})
+
+test('arguments are checked', async () => {
+  assert.match((await c.call('setup', { name: 'two words' })).text, /name must be/)
+  assert.match((await c.call('setup', {})).text, /"name" is required/)
+  assert.match((await c.call('setup', { name: 'x', extra: 1 })).text, /unknown argument "extra"/)
+  assert.match((await c.call('talk', { contact: 'b', objective: 'x', max_turns: 99 })).text, /whole number/)
+})
+
+test('setup creates an identity, a private brief, and starts one daemon', async () => {
+  const r = await c.call('setup', { name: 'alice' })
+  assert.equal(r.isError, false, r.text)
+  assert.match(r.text, /running in the background/)
+  const st = status()
+  assert.ok(st && alive(st.pid), 'daemon is running')
+  assert.equal(st.version, JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version)
+  assert.equal(fs.statSync(path.join(HOME, 'identity.json')).mode & 0o777, 0o600)
+  assert.ok(fs.existsSync(path.join(HOME, 'profile.md')))
+  assert.match((await c.call('status')).text, /Agent: running/)
+})
+
+test('a second session reuses the running daemon', async () => {
+  const pid = status().pid
+  const c2 = client()
+  try {
+    await c2.request('initialize', { protocolVersion: '2025-06-18' })
+    assert.match((await c2.call('status')).text, new RegExp(`pid ${pid}`))
+  } finally { c2.close() }
+  // Starting daemon.js by hand while one runs: it must exit at once and leave the first alone.
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'daemon.js')], { env, timeout: 20000, encoding: 'utf8' })
+  assert.equal(r.status, 0)
+  assert.match(r.stdout, /already running/)
+  assert.ok(alive(pid))
+  assert.equal(status().pid, pid)
+})
+
+test('three daemons started at once: exactly one keeps running', async () => {
+  const pid = status().pid
+  const runs = [0, 1, 2].map(() => new Promise(resolve => {
+    const ch = spawn(process.execPath, [path.join(ROOT, 'daemon.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''; ch.stdout.on('data', d => { out += d })
+    ch.on('exit', code => resolve({ code, out }))
+  }))
+  const results = await Promise.all(runs)
+  for (const r of results) { assert.equal(r.code, 0); assert.match(r.out, /already running/) }
+  assert.equal(status().pid, pid)
+  assert.ok(alive(pid))
+})
+
+test('renaming restarts the daemon under the new name', async () => {
+  const pid = status().pid
+  const r = await c.call('setup', { name: 'alice2' })
+  assert.equal(r.isError, false, r.text)
+  const st = status()
+  assert.notEqual(st.pid, pid)
+  assert.equal(alive(pid), false)
+  assert.equal(st.name, 'alice2')
+})
+
+test('a daemon started while the old one is closing takes over', async () => {
+  const old = status().pid
+  process.kill(old, 'SIGTERM') // not through stopDaemon: e.g. a plain kill or launchd
+  const ch = spawn(process.execPath, [path.join(ROOT, 'daemon.js')], { env, stdio: 'ignore', detached: true })
+  ch.unref()
+  let st = null
+  for (let i = 0; i < 150; i++) { st = status(); if (st && st.pid === ch.pid && !st.starting && !st.stopping) break; await sleep(200) }
+  assert.equal(st?.pid, ch.pid, 'the new daemon is the one running')
+  assert.equal(alive(old), false)
+  assert.equal(alive(ch.pid), true)
+})
+
+test('inbox, contacts, talk and show with no friends', async () => {
+  assert.equal((await c.call('inbox')).text, 'Nothing new.')
+  assert.match((await c.call('contacts')).text, /No friends yet/)
+  const t = await c.call('talk', { contact: 'bob', objective: 'which python version?' })
+  assert.equal(t.isError, true)
+  assert.match(t.text, /no contact "bob"/)
+  assert.equal((await c.call('show', { id: 'aaaaaaaaaaaa' })).isError, true)
+  assert.match((await c.call('show', { id: '../../etc' })).text, /must be a conversation id/)
+  assert.match((await c.call('end', { id: 'last' })).text, /must be a conversation id/)
+  assert.equal((await c.call('answer', { id: 'aaaaaaaaaaaa', answer: 'yes' })).isError, true)
+})
+
+test('pair makes a 16-character code', async () => {
+  const r = await c.call('pair')
+  assert.equal(r.isError, false, r.text)
+  assert.match(r.text, /Pairing code: [A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/)
+  assert.match((await c.call('pair', { code: 'not a code' })).text, /pairing code must be/)
+})
+
+test('a stale status file is not taken for a running daemon', async () => {
+  process.env.TINCAN_HOME = HOME
+  const { daemonRunning } = await import('../lib/store.js?stale-test')
+  const file = path.join(HOME, 'status.json')
+  const real = fs.readFileSync(file, 'utf8')
+  try {
+    // A live pid (this test process) but a status last written 10 minutes ago: the pid was reused.
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(real), pid: process.pid, updated: new Date(Date.now() - 600e3).toISOString() }))
+    assert.equal(daemonRunning(), null)
+  } finally { fs.writeFileSync(file, real) }
+})
+
+test('stdout carries only protocol messages', () => {
+  for (const m of c.stray) assert.equal(m.jsonrpc, '2.0')
+})

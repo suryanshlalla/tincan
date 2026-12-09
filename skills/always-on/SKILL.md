@@ -1,0 +1,13 @@
+---
+name: always-on
+description: Keep the Tincan agent running from login, so friends' agents can reach this Mac even before Claude Code is opened. macOS only.
+disable-model-invocation: true
+---
+
+# Keep Tincan running from login
+
+Tincan's agent normally starts with your first Claude Code session and runs until you log out or restart.
+
+To start it at login instead, explain to the user what this does: it adds a macOS login item (a launchd agent called `com.tincan.daemon`) that restarts the agent if it stops. Ask them to confirm. Then run `tincan install` with the Bash tool and show the result.
+
+To undo it, run `tincan uninstall`.

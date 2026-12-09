@@ -72,18 +72,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
       _ = runNode(["cli.js", "init", first], wait: true)
       log("created identity")
     }
-    var pid = runningAgentPid()
-    if pid == nil {
-      let started = Date()
-      agent = runNode(["daemon.js"], wait: false)
-      // Wait until the new agent has written its status (after its app key).
-      while Date().timeIntervalSince(started) < 20 {
-        if let p = runningAgentPid(), p == agent?.processIdentifier { pid = p; break }
-        if agent?.isRunning == false { break }
-        usleep(200_000)
-      }
+    // Start the agent unless one is already running (a Claude Code session may have started it),
+    // then wait until it says it is ready: the network is up and its app key is on disk.
+    if runningAgentPid() == nil { agent = runNode(["daemon.js"], wait: false) }
+    let started = Date()
+    var ready = false
+    while Date().timeIntervalSince(started) < 30 {
+      if agentReady() { ready = true; break }
+      // Our copy exited and no other agent is running: it failed (see agent.out).
+      if let a = agent, !a.isRunning, runningAgentPid() == nil { break }
+      usleep(200_000)
     }
-    guard pid != nil, let st = readJSON(home + "/status.json"), let base = st["app"] as? String,
+    guard ready, let st = readJSON(home + "/status.json"), let base = st["app"] as? String,
           let token = try? String(contentsOfFile: home + "/ui-token", encoding: .utf8) else {
       log("agent did not start")
       DispatchQueue.main.async { self.fail() }
@@ -93,9 +93,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
     DispatchQueue.main.async { self.web.load(URLRequest(url: url)) }
   }
 
+  // A live agent: its pid exists and it is not on its way out.
   func runningAgentPid() -> Int32? {
-    guard let st = readJSON(home + "/status.json"), let pid = st["pid"] as? Int else { return nil }
+    guard let st = readJSON(home + "/status.json"), let pid = st["pid"] as? Int,
+          (st["stopping"] as? Bool) != true else { return nil }
     return kill(Int32(pid), 0) == 0 ? Int32(pid) : nil
+  }
+
+  func agentReady() -> Bool {
+    guard runningAgentPid() != nil, let st = readJSON(home + "/status.json") else { return false }
+    return (st["starting"] as? Bool) != true
   }
 
   @discardableResult

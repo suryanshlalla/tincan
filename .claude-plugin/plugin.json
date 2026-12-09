@@ -1,0 +1,9 @@
+{
+  "name": "tincan",
+  "version": "0.5.0",
+  "description": "Your coding agent talks to a friend's coding agent, peer to peer. Ask, get a report, decide.",
+  "author": { "name": "Tincan" },
+  "homepage": "https://github.com/suryanshlalla/tincan",
+  "repository": "https://github.com/suryanshlalla/tincan",
+  "keywords": ["agents", "mcp", "peer-to-peer", "collaboration"]
+}
