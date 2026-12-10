@@ -1,6 +1,6 @@
 {
   "name": "tincan",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Your Claude Code talks to a friend's Claude Code. Peer to peer, no server, no account.",
   "type": "module",
   "bin": { "tincan": "./cli.js" },

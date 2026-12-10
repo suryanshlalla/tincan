@@ -66,7 +66,8 @@ The tools your agent uses behind these are listed in [docs/HOW-IT-WORKS.md](docs
 - You see the file list and size before anything is sent, and confirm it yourself in a Claude Code dialog (where no dialog can be shown, run `tincan send` or `tincan review` in your own terminal and type yes). `.env` files, key files and text matching common key formats are blocked.
 - Received files go to quarantine and are never run. The reviewer can only read them.
 - A question about your code is answered only from folders you listed for that friend, and only from committed files: uncommitted changes, git-ignored files (`.env`, build output), links, agent config, binaries and anything that looks like a key or a never-share value are left out. You approve the first question from each friend (yes, always or no). `revoke` takes "always" or a share back.
-- Notices at your prompt carry counts and conversation ids only, never a friend's words.
+- Notices at your prompt carry counts and conversation ids only, never a friend's words. You are also told when a friend, an "always" or a shared folder was added since the last notice.
+- A guard hook keeps your own agent from going around the dialogs, even in bypass mode: it can't read or edit Tincan's folder, run shell commands that name Tincan (except a read-only `tincan status` and the like, and `tincan stop`), or turn Tincan or its hooks off. It reads command text, so a command that builds the name at run time can still get through; the real wall is not letting an agent that talks to other people's agents run shell commands without asking you. Working on Tincan itself? Set `TINCAN_GUARD=dev` in your own shell.
 - Per-friend limits on conversations, messages and file handoffs (see Limits below).
 
 Details and what is not protected yet: [SECURITY.md](SECURITY.md). Architecture: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).

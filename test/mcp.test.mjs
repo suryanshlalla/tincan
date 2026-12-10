@@ -230,7 +230,8 @@ test('inbox, contacts, talk and show with no friends', async () => {
   assert.match((await c.call('end', { id: 'last' })).text, /"id" is not valid: Conversation id/)
   assert.equal((await c.call('answer', { id: 'aaaaaaaaaaaa', answer: 'yes' })).isError, true)
   assert.match((await c.call('remove', { contact: 'bob' })).text, /no contact bob/)
-  assert.match((await c.call('send', { contact: 'bob', paths: ['x.py'] })).text, /no contact "bob"/)
+  // This client shows no dialogs: refused before any file is read or git runs, whatever the contact.
+  assert.match((await c.call('send', { contact: 'bob', paths: ['x.py'] })).text, /can't show Tincan's confirmation dialog/)
   assert.match((await c.call('send', { contact: 'bob', paths: 'x.py' })).text, /must be a list/)
   assert.match((await c.call('accept', { id: 'aaaaaaaaaaaa', dest: '/tmp/x' })).text, /no received files/)
 })

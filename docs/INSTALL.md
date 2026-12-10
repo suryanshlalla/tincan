@@ -52,7 +52,7 @@ Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version
 - `/tincan:open` opens the local app in your browser.
 - `/tincan:always-on` (macOS) keeps Tincan reachable from login, even before you open Claude Code.
 
-`tincan` commands such as `tincan stop` work in Claude Code's shell while the plugin is enabled.
+Read-only `tincan` commands (`tincan status`, `tincan contacts`), `tincan stop` and `tincan uninstall` work in Claude Code's shell while the plugin is enabled. Tincan's guard refuses the others there; run them in your own terminal.
 
 If a friend can't reach you, ask Claude for the Tincan status. The network line says whether this machine is reachable, behind a normal NAT, behind a strict NAT, or offline. `contacts` shows when each friend was last seen and which Tincan version they run.
 

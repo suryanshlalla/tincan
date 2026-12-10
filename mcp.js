@@ -251,8 +251,9 @@ async function handoffTool (args) {
   await needDaemon()
   if (args.paths !== undefined && !(Array.isArray(args.paths) && args.paths.every(p => typeof p === 'string'))) fail('"paths" must be a list of file or folder paths')
   const review = args.kind === 'review'
-  const prep = await A.prepareHandoff({ ...args, contact: str(args.contact, 'contact'), cwd: projectDir() })
+  // Checked first: without a dialog nothing can be sent, so no file is read and git never runs.
   if (!canAskUser()) return doItThemselves(review ? 'Sending changes for a review' : 'Sending files', `with ${review ? 'tincan review <name> in the project folder' : 'tincan send <name> <files...>'} in their own terminal`)
+  const prep = await A.prepareHandoff({ ...args, contact: str(args.contact, 'contact'), cwd: projectDir() })
   const what = review ? `the changes on this branch (${prep.count} file(s), ${prep.kb}) for a review` : `${prep.count} file(s) (${prep.kb}) for a check`
   const h = await askUser(lines(
     `Send ${what} to the agent of ${friendTag(prep.contact, prep.peerKey)}?`,
@@ -299,7 +300,7 @@ const handlers = {
     const sh = loadShares()
     return lines(
       `Tincan ${VERSION}. Name: ${id.name}. Data folder: ${HOME}`,
-      st ? `Agent: running (pid ${st.pid}). Friends online: ${(st.online || []).join(', ') || 'none'}.` : `Agent: not running. Its log: ${HOME}/agent.out`,
+      st ? `Agent: running (pid ${st.pid}). Friends online: ${(st.online || []).join(', ') || 'none'}.` : `Agent: not running. Its log is ${HOME}/agent.out; Tincan's folder is closed to Claude, so ask the user to look at it.`,
       st ? A.networkLine(st.net) : '',
       st?.claude?.checked && !st.claude.ok ? 'Problem: the agent cannot find Claude Code (`claude`), so it cannot write replies. Make sure `claude` works in a terminal, then restart Claude Code.' : '',
       st?.engineError ? `Problem: the last reply failed: ${st.engineError.message}` : '',

@@ -398,3 +398,46 @@ test('a quarantine folder left without its record (a crash in between) is replac
   assert.equal(fs.existsSync(other), false)
   assert.equal(fs.existsSync(stranded), true, 'a recorded folder stays')
 })
+
+test('a header with a folder laid out like git\'s own data (HEAD with config, objects, refs) is refused, nothing written', () => {
+  const p = pair()
+  const h = sha(Buffer.alloc(0))
+  const sets = [['proj/HEAD', 'proj/config', 'proj/refs/heads/main'], ['HEAD', 'objects/info/packs'], ['x/head', 'x/Refs/heads/main'], ['a/HEAD', 'a/commondir']]
+  for (const set of sets) {
+    const replies = rawB(p, header({ total: 0, files: set.map(x => ({ path: x, size: 0, sha256: h })) }))
+    assert.deepEqual(replies, [{ t: 'xack', xfer: 'abcdefabcdef', ok: false, reason: REASONS.gitData }], JSON.stringify(set))
+  }
+  // A .git folder in any case is an unsafe path.
+  assert.equal(rawB(p, header({ total: 0, files: [{ path: 'src/.GIT/config', size: 0, sha256: h }] }))[0].reason, REASONS.badPath)
+  // A file called HEAD alone, or config files elsewhere, are fine.
+  assert.deepEqual(rawB(p, header({ total: 0, files: ['docs/HEAD', 'config', 'src/refs.js'].map(x => ({ path: x, size: 0, sha256: h })) })), [])
+  assert.deepEqual(fs.readdirSync(path.join(p.homeB, 'quarantine')), [])
+})
+
+test('a refused id sent again gets the same refusal, without its bytes being taken or the owner asked again', () => {
+  const home = tmp(); const replies = []; let asked = 0
+  const t = createTransfers({ home, quota: { perDay: 5 }, send: (peer, m) => { replies.push(m); return true }, onReceived: () => { asked++; return false } })
+  const data = Buffer.from('abc')
+  const h = header({ id: '444444444444', total: 3, files: [{ path: 'a.txt', size: 3, sha256: sha(data) }] })
+  for (let i = 0; i < 4; i++) {
+    t.handle(A, h)
+    t.handle(A, { t: 'chunk', xfer: h.id, i: 0, off: 0, data: data.toString('base64') })
+    t.handle(A, { t: 'xdone', xfer: h.id })
+  }
+  assert.equal(asked, 1)
+  assert.deepEqual(replies.filter(r => r.ok === false && r.reason !== REASONS.unknown).map(r => r.reason), Array(4).fill(REASONS.refused))
+  assert.equal(fs.readdirSync(path.join(home, 'xfers')).length, 1)
+  assert.deepEqual(fs.readdirSync(path.join(home, 'quarantine')).flatMap(d => fs.readdirSync(path.join(home, 'quarantine', d))), [])
+})
+
+test('transfers refused after they arrived count toward the daily limit, so xfers/ cannot grow without end', () => {
+  const home = tmp(); const replies = []
+  const t = createTransfers({ home, quota: { perDay: 2 }, send: (peer, m) => { replies.push(m); return true }, onReceived: () => false })
+  const h = sha(Buffer.alloc(0))
+  for (const id of ['111111111111', '222222222222', '333333333333']) {
+    t.handle(A, header({ id, total: 0, files: [{ path: 'a', size: 0, sha256: h }] }))
+    t.handle(A, { t: 'xdone', xfer: id })
+  }
+  assert.deepEqual(replies.map(r => r.reason), [REASONS.refused, REASONS.refused, REASONS.daily, REASONS.unknown])
+  assert.equal(fs.readdirSync(path.join(home, 'xfers')).length, 2)
+})

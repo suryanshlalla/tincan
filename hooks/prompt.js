@@ -10,12 +10,16 @@ try {
   try { if (!process.stdin.isTTY) input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}') } catch {}
   const { loadIdentity } = await import('../lib/store.js')
   if (loadIdentity()) {
-    const { notice } = await import('../lib/notice.js')
+    const { notice, trustNotice } = await import('../lib/notice.js')
     const text = notice(input?.session_id)
-    if (text) {
+    // Trust that grew since last told goes to the user only, not into the agent's context.
+    let trust = null
+    try { trust = trustNotice() } catch {}
+    const message = [text && `Tincan: ${text}.`, trust].filter(Boolean).join(' ')
+    if (message) {
       process.stdout.write(JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `Tincan: ${text}. Use the Tincan inbox and show tools to read them, and tell the user.` },
-        systemMessage: `Tincan: ${text}.`
+        ...(text ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `Tincan: ${text}. Use the Tincan inbox and show tools to read them, and tell the user.` } } : {}),
+        systemMessage: message
       }))
     }
   }

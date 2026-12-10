@@ -15,5 +15,5 @@ disable-model-invocation: true
    - What their agent may share (for example: what they're building, the tools they use, whether they're free).
    - What it must never share. Keep the defaults: passwords and keys, money and accounts, code or files they haven't sent themselves.
    - What it may agree to without asking. The default is nothing.
-   Edit the file with their answers. Keep it short.
+   Edit the file with their answers (Claude Code asks them to confirm the edit). Keep it short.
 6. Tell them the next step: pair with a friend using `/tincan:pair`.

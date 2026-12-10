@@ -30,9 +30,14 @@ try {
   }
 
   // Everything waiting, said once; recorded for this session so the prompt hook doesn't repeat it.
-  const { notice } = await import('../lib/notice.js')
+  const { notice, trustNotice } = await import('../lib/notice.js')
   const summary = notice(input?.session_id, { onlyNew: false })
-  if (summary) out(`Tincan: ${summary}. Use the Tincan inbox and show tools to read them, and tell the user.`, `Tincan: ${summary}.`)
+  // Trust that grew since last told goes to the user only, not into the agent's context.
+  let trust = null
+  try { trust = trustNotice() } catch {}
+  const message = [summary && `Tincan: ${summary}.`, trust].filter(Boolean).join(' ')
+  if (summary) out(`Tincan: ${summary}. Use the Tincan inbox and show tools to read them, and tell the user.`, message)
+  else if (trust) process.stdout.write(JSON.stringify({ systemMessage: trust }))
 } catch {
   // Not set up correctly, or the data folder is unreadable: say nothing.
 }

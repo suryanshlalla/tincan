@@ -32,8 +32,11 @@ test('engineEnv: no other tool\'s keys or tokens, only what claude needs; always
   assert.equal(env.CLAUDE_CODE_SAFE_MODE, '1')
   assert.equal(env.TINCAN_HOME, undefined, 'a model run never learns where Tincan keeps its files')
   // Nothing else slips in: every variable is on the list, starts with ANTHROPIC_, or is the safe-mode flag.
-  const allowed = /^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_ALL|LC_CTYPE|TMPDIR|TERM|NODE_EXTRA_CA_CERTS|HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy|ANTHROPIC_\w+|CLAUDE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_SAFE_MODE)$/
+  const allowed = /^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_ALL|LC_CTYPE|TMPDIR|TERM|NODE_EXTRA_CA_CERTS|HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy|ANTHROPIC_\w+|CLAUDE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_SAFE_MODE|GIT_CONFIG_NOSYSTEM|GIT_CONFIG_COUNT|GIT_CONFIG_(KEY|VALUE)_\d)$/
   for (const k of Object.keys(env)) assert.match(k, allowed)
+  // git run by claude in the reviewer's folder: no repository without a .git, no fsmonitor, no hooks.
+  const cfg = Object.fromEntries(Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => [env['GIT_CONFIG_KEY_' + i], env['GIT_CONFIG_VALUE_' + i]]))
+  assert.deepEqual(cfg, { 'safe.bareRepository': 'explicit', 'core.fsmonitor': 'false', 'core.hooksPath': '/dev/null' })
 })
 
 test('daemonEnv: the same, plus TINCAN_HOME and the usual install folders on PATH', () => {

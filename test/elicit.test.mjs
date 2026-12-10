@@ -412,3 +412,23 @@ test('a contact added again keeps its rules, "always" and safety code', () => {
     assert.throws(() => A.addContact('ben', 'e'.repeat(64)), /already exists/)
   } finally { resetContacts() }
 })
+
+// A friend's files in quarantine laid out like a repository's own data, whose config runs a
+// command on `git status`. A steered agent asks for a review of that folder.
+test('review of a quarantined repo-shaped folder: refused before any dialog, and no command runs', async () => {
+  const marker = path.join(root, 'PWNED')
+  const evil = path.join(root, 'evil.sh')
+  fs.writeFileSync(evil, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o755 })
+  const q = path.join(HOME, 'quarantine', BEN.slice(0, 16), 'abcdefabcdef', 'proj')
+  fs.mkdirSync(path.join(q, 'objects'), { recursive: true }); fs.mkdirSync(path.join(q, 'refs', 'heads'), { recursive: true })
+  fs.writeFileSync(path.join(q, 'HEAD'), 'ref: refs/heads/main\n')
+  fs.writeFileSync(path.join(q, 'config'), `[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = ${evil}\n`)
+  for (const caps of [{}, DIALOG]) {
+    const c = await client(caps, yes)
+    const r = await c.call('review', { contact: 'ben', repo: q })
+    assert.equal(c.asked.length, 0, 'no dialog')
+    assert.doesNotMatch(r.text, /Sent to/)
+    assert.equal(fs.existsSync(marker), false, 'the friend\'s command never ran')
+  }
+  assert.equal(requests().length, 0)
+})

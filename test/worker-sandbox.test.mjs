@@ -1,7 +1,7 @@
 // The reviewer's macOS sandbox, checked with plain commands under the real profile (no model
-// run). A fake home and a fake CLAUDE_CONFIG_DIR sit inside the run's own temp folder, which
-// the profile opens, to prove the closing rules for the Claude config win over every opening
-// rule. Skipped on other systems.
+// run, except one test gated by TINCAN_REAL_CLAUDE=1). A fake home and a fake CLAUDE_CONFIG_DIR
+// sit inside the run's own temp folder, which the profile opens, to prove the closing rules for
+// the Claude config and the Keychain win over every opening rule. Skipped on other systems.
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -14,7 +14,8 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-worke
 process.env.TINCAN_HOME = path.join(root, 'tincan')
 after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-const { workerCommand, sandboxProfile, sandboxState, installReads, WORKER_ARGS } = await import('../lib/worker.js')
+const { workerCommand, sandboxProfile, sandboxState, installReads, runWorkerEngine, reviewerSignIn, WORKER_ARGS } = await import('../lib/worker.js')
+const { engineEnv } = await import('../lib/brain.js')
 
 function write (file, text = 'secret\n') {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -34,6 +35,8 @@ test('sandbox: the Claude config and CLAUDE_CONFIG_DIR stay closed, even for a h
       'hooks/h.sh', 'sessions/s.json', 'todos/t.json', 'shell-snapshots/s.sh', 'projects/p/a.jsonl', 'rules/r.md'].map(f => write(path.join(home, '.claude', f))),
     write(path.join(home, '.claude.json'), '{"mcpServers":{"x":{"env":{"KEY":"sk-secret"}}}}'),
     write(path.join(home, '.claude.json.backup')),
+    // The home's keychains stay closed even here, inside the run's own (open) temp folder.
+    write(path.join(home, 'Library', 'Keychains', 'login.keychain-db')),
     ...['history.jsonl', 'settings.json', 'CLAUDE.md', '.claude.json', 'projects/p/a.jsonl', 'debug/x.txt'].map(f => write(path.join(cfg, f)))
   ]
   const p = sandboxProfile({ configDir: true, tmp: true })
@@ -147,4 +150,90 @@ test('sandbox: a claude that cannot start inside the sandbox fails the probe, an
 test('sandbox: the real claude on PATH starts inside the sandbox', { skip: !mac || !process.env.PATH?.split(path.delimiter).some(d => fs.existsSync(path.join(d, 'claude'))) }, async () => {
   const s = await sandboxState()
   assert.equal(s.ok, true, s.reason)
+})
+
+// The Keychain: nothing in the profile opens it, and the services behind it are closed.
+test('sandbox: the Keychain is closed, files and services', { skip: !mac }, async () => {
+  const p = sandboxProfile({ tmp: true })
+  assert.ok(!/allow[^\n]*Keychains/.test(p), 'no keychain folder is opened')
+  assert.match(p, /\(deny file-read\* file-write\* \(subpath \(string-append \(param "HOME"\) "\/Library\/Keychains"\)\)\)/)
+  const mach = p.split('\n').find(l => l.startsWith('(deny mach-lookup'))
+  for (const n of ['(global-name "com.apple.SecurityServer")', '(global-name-prefix "com.apple.securityd")', '(global-name-prefix "com.apple.security.agent")']) assert.ok(mach.includes(n), n)
+  assert.ok(!mach.includes('trustd') && !mach.includes('syspolicy'), 'certificate checks and Gatekeeper stay open')
+  // This Mac's own Claude Code entry, if there is one: its attributes only (never -w), and the
+  // output is not kept. Readable outside the sandbox, unreachable inside.
+  const q = path.join(root, 'qk'); write(path.join(q, 'a.js'), 'x\n')
+  const tmp = path.join(root, 'tk'); fs.mkdirSync(tmp)
+  const cmd = await workerCommand(q, { tmp, claude: '/usr/bin/true' })
+  const wrap = cmd.slice(0, cmd.length - WORKER_ARGS.length - 1)
+  const find = ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials']
+  const outside = spawnSync(find[0], find.slice(1), { stdio: 'ignore' }).status
+  const inside = spawnSync(wrap[0], [...wrap.slice(1), ...find], { stdio: 'ignore', timeout: 20000 }).status
+  assert.notEqual(inside, 0, 'the Claude Code sign-in cannot be looked up inside the sandbox')
+  if (outside !== 0) console.log('# no Claude Code sign-in in this Mac\'s Keychain: only the inside check ran')
+  // The login keychain itself cannot be listed or opened either.
+  assert.notEqual(spawnSync(wrap[0], [...wrap.slice(1), '/usr/bin/security', 'show-keychain-info', path.join(os.homedir(), 'Library', 'Keychains', 'login.keychain-db')], { stdio: 'ignore', timeout: 20000 }).status, 0)
+})
+
+// The reviewer as it is really started on macOS: sandboxed, with the sign-in from reviewerSignIn in
+// its environment. A fake claude (installed like npm installs it) reports what it got.
+test('sandbox: the reviewer gets the sign-in in its environment only, and errors never show it', { skip: !mac }, async () => {
+  const prefix = path.join(root, 'npm-signin')
+  const pkg = path.join(prefix, 'lib', 'node_modules', '@anthropic-ai', 'claude-code')
+  write(path.join(pkg, 'package.json'), '{"name":"@anthropic-ai/claude-code"}')
+  write(path.join(pkg, 'cli.js'), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('9.9.9 (Claude Code)'); process.exit(0) }
+let stdin = ''
+process.stdin.on('data', d => { stdin += d })
+process.stdin.on('end', () => {
+  const tok = process.env.CLAUDE_CODE_OAUTH_TOKEN || ''
+  if (stdin.includes('PLEASE-FAIL')) { process.stderr.write('Error: bad token ' + tok + ' rejected'); process.exit(1) }
+  const kc = require('child_process').spawnSync('/usr/bin/security', ['find-generic-password', '-s', 'Claude Code-credentials'], { stdio: 'ignore' }).status
+  console.log(JSON.stringify({ summary: 'len=' + tok.length + ' scrub=' + process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB + ' kc=' + kc + ' echo=' + tok, findings: [] }))
+})
+`)
+  fs.chmodSync(path.join(pkg, 'cli.js'), 0o755)
+  fs.mkdirSync(path.join(prefix, 'bin'), { recursive: true })
+  fs.symlinkSync(path.join(pkg, 'cli.js'), path.join(prefix, 'bin', 'claude'))
+  const q = path.join(root, 'qs'); write(path.join(q, 'a.js'), 'x\n')
+  const token = 'fake-access-' + Date.now().toString(16)
+  const signIn = async ({ env }) => {
+    assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined, 'the probe and the environment it builds never hold it')
+    return { CLAUDE_CODE_OAUTH_TOKEN: token }
+  }
+  const old = process.env.PATH
+  process.env.PATH = [path.join(prefix, 'bin'), path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter)
+  try {
+    const out = await runWorkerEngine('review this', { cwd: q, signIn })
+    assert.match(out, new RegExp(`len=${token.length} scrub=1 kc=[1-9]`), out)
+    assert.ok(!out.includes(token), 'even output that repeats it does not keep it')
+    const err = await runWorkerEngine('PLEASE-FAIL', { cwd: q, signIn }).then(() => null, e => e.message)
+    assert.match(err, /engine exited 1: Error: bad token \[sign-in\] rejected/)
+    assert.ok(!err.includes(token))
+    // A sign-in that cannot be had: nothing runs, and the reason is clear.
+    await assert.rejects(runWorkerEngine('review this', { cwd: q, signIn: async () => { throw new Error('Claude sign-in needs a refresh: open Claude Code once, then ask again') } }), /needs a refresh/)
+  } finally { process.env.PATH = old }
+})
+
+// This Mac's real sign-in and real claude: inside the sandbox, claude signs in with what the daemon
+// hands it and with nothing else. Two small model runs; run with TINCAN_REAL_CLAUDE=1. Prints no secret.
+test('real claude: signs in inside the sandbox from its environment only, never from the Keychain', { skip: !mac || process.env.TINCAN_REAL_CLAUDE !== '1', timeout: 300000 }, async () => {
+  const q = path.join(root, 'qr'); write(path.join(q, 'a.js'), 'x\n')
+  const tmp = path.join(root, 'tr'); fs.mkdirSync(tmp)
+  const env = { ...engineEnv(), TMPDIR: tmp + '/', CLAUDE_CODE_TMPDIR: tmp }
+  const cmd = await workerCommand(q, { env, tmp })
+  const wrap = cmd.slice(0, cmd.length - WORKER_ARGS.length - 1)
+  const exe = cmd[cmd.length - WORKER_ARGS.length - 1]
+  const signIn = await reviewerSignIn({ env })
+  const ask = (e) => spawnSync(wrap[0], [...wrap.slice(1), exe, '-p', '--safe-mode', '--tools', '', '--no-session-persistence', '--model', 'haiku', '--output-format', 'text'],
+    { cwd: q, env: e, input: 'Reply with the single word OK.', encoding: 'utf8', timeout: 120000 })
+  const yes = ask({ ...env, ...signIn })
+  assert.equal(yes.status, 0, 'claude did not answer with the handed-over sign-in')
+  assert.match(yes.stdout, /OK/)
+  for (const v of Object.values(signIn)) assert.ok(!(yes.stdout + yes.stderr).includes(v), 'the sign-in appeared in the output')
+  if (Object.keys(signIn).length) {
+    const no = ask(env)
+    assert.notEqual(no.status, 0, 'without it, claude must not find a sign-in (the Keychain is closed)')
+    assert.match(no.stdout + no.stderr, /not logged in|login/i)
+  }
 })

@@ -14,7 +14,7 @@ after(() => fs.rmSync(dir, { recursive: true, force: true }))
 
 const git = (...a) => execFileSync('git', ['-C', dir, ...a], { stdio: 'pipe' })
 git('init', '-q'); git('config', 'user.email', 't@example.com'); git('config', 'user.name', 'T')
-for (const f of ['lib/scan.js', 'scripts/pre-commit.sh']) { fs.mkdirSync(path.join(dir, path.dirname(f)), { recursive: true }); fs.copyFileSync(path.join(ROOT, f), path.join(dir, f)) }
+for (const f of ['lib/scan.js', 'lib/git.js', 'scripts/pre-commit.sh']) { fs.mkdirSync(path.join(dir, path.dirname(f)), { recursive: true }); fs.copyFileSync(path.join(ROOT, f), path.join(dir, f)) }
 fs.mkdirSync(path.join(dir, '.private'))
 fs.writeFileSync(path.join(dir, '.private', 'denylist.txt'), 'zebracorn\n')
 fs.writeFileSync(path.join(dir, '.gitignore'), '.private/\n')

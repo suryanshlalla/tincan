@@ -8,13 +8,15 @@ For engineers.
 | --- | --- | --- |
 | MCP server | `mcp.js` | Stdio JSON-RPC server that Claude Code starts. Exposes the tools. Starts the daemon if needed. Wraps all friend text as untrusted before it reaches your main agent. |
 | Skills | `skills/*/SKILL.md` | The slash commands: setup, pair, ask, share, send, review, brief, open, always-on. |
-| Hooks | `hooks/session-start.js`, `hooks/prompt.js` | At session start, and at a prompt when something new arrived, tell the session and you how many questions and reports wait. Counts and ids only, never a friend's words. Logic in `lib/notice.js`. |
+| Hooks | `hooks/session-start.js`, `hooks/prompt.js` | At session start, and at a prompt when something new arrived, tell the session and you how many questions and reports wait. Counts and ids only, never a friend's words. They also tell you (not the agent) when friends, "always" answers or shared folders were added since the last notice. Logic in `lib/notice.js`. |
+| Guard | `hooks/guard.js` | Before each `Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Read`, `Grep` and `Glob` call, refuses the ones that would go around Tincan's dialogs: Tincan's folder, shell commands that name Tincan (except a single read-only `tincan` call, `stop` or `uninstall`), patterns that could name Tincan's folder, Tincan's installed plugin, and changes to Claude Code's settings or plugin list that turn the plugin or hooks off. See [SECURITY.md](../SECURITY.md#your-own-agent-going-around-the-dialogs). |
 | Daemon | `daemon.js` | One per home. Runs the Hyperswarm node, the outbox, the conversation engine, pairing, and the local web app. |
 | Brain | `lib/brain.js` | Writes replies by running `claude -p --safe-mode --tools ""` in an empty folder. |
 | Worker | `lib/worker.js` | Reviews received files, and answers questions about shared folders, with `Read`, `Grep`, `Glob` only. |
 | Share | `lib/share.js` | The shares file, folder checks, and committed-only snapshots of shared folders. |
 | Transfers | `lib/transfer.js` | Chunked file handoff, quarantine, quotas. |
 | Scan | `lib/scan.js` | Path safety, file collection, secret scanning, git patches. |
+| Git | `lib/git.js` | Runs every git command with hardening: no repository without a `.git`, no fsmonitor, hooks or inherited `GIT_*` settings. |
 | Store | `lib/store.js` | Paths, config, contacts, pairing keys, conversation files and their index. |
 | Actions | `lib/actions.js` | What the MCP tools and the CLI do. |
 | CLI | `cli.js` | The `tincan` command. |
@@ -64,9 +66,9 @@ Messages to an offline friend wait in `outbox/` and are resent until acked, for 
 4. The receiver validates every field, writes chunks in order, checks sizes and sha256, then moves the folder to quarantine and sends `xack`.
 5. Each handoff asks the receiver yes, always or no, until they answer always for that friend and kind (files or review). Only those exact words count; anything else is refused. The yes is saved on the conversation (`consented`); the worker never runs without it. Nothing is run. "No" deletes the files. Ending a handoff never runs an agent: a sender who ends it before delivery sends nothing, a sender's end before the friend answers withdraws the files on their side, and a receiver who ends it deletes the files. If the files were taken out of quarantine (accept) before the yes, no review runs and the friend is told so.
 6. On yes, the worker reviews the files. For `review` it reads the patch. For `files` it checks whether the scripts would run on this machine, using an environment card (`lib/envcard.js`). It returns one JSON object with findings, a summary, questions and a fit note, all capped. This goes back as the final message, and becomes the sender's report.
-7. To use received files, call `accept` with a folder. Tincan asks you in a dialog first, naming the friend with their safety code and listing files that tools run on their own (`conftest.py`, test files, `package.json`, `Makefile` and similar). It moves them into a new subfolder and never overwrites unless told. It refuses your home folder itself, tool settings folders at any depth (`.claude`, `.config`, `.github`, `.vscode` and the like), other hidden folders outside a git project, `~/Library`, `CLAUDE_CONFIG_DIR` and Tincan's own folder, checked with symlinks resolved. Files that would configure an agent or tool (`.claude/`, `CLAUDE.md`, `.mcp.json`, `.clinerules`, `.vscode/`, `.cargo/`, git hooks and similar; the list is `AGENT_CONFIG` in `lib/scan.js`) stay in quarantine.
+7. To use received files, call `accept` with a folder. Tincan asks you in a dialog first, naming the friend with their safety code and listing files that tools run on their own (`conftest.py`, test files, `package.json`, `Makefile`, `Gemfile`, tool config files such as `prettier.config.js`, and similar). It moves them into a new subfolder and never overwrites unless told. It refuses your home folder itself, tool settings folders at any depth (`.claude`, `.config`, `.github`, `.vscode` and the like), other hidden folders outside a git project, `~/Library`, `CLAUDE_CONFIG_DIR` and Tincan's own folder, checked with symlinks resolved. Files that would configure an agent or tool (`.claude/`, `CLAUDE.md`, `.mcp.json`, `.clinerules`, `.vscode/`, `.cargo/`, git hooks and similar; the list is `AGENT_CONFIG` in `lib/scan.js`) stay in quarantine. A handoff with a folder laid out like git's own data (`HEAD` next to `config`, `objects/` or `refs/`) is refused on arrival and never accepted, because git would run commands from its config.
 
-Limits: 100 files, 5 MB per handoff and per file, 200 characters per path. Quota per friend: 5 handoffs a day and 50 MB in quarantine. Up to 3 resends for lost or corrupt data. No partial resume: a whole resend is simpler and cheap at 5 MB.
+Limits: 100 files, 5 MB per handoff and per file, 200 characters per path. Quota per friend: 5 handoffs a day (also those refused after they arrived) and 50 MB in quarantine. Up to 3 resends for lost or corrupt data. No partial resume: a whole resend is simpler and cheap at 5 MB.
 
 ## A question about a friend's code
 
@@ -141,6 +143,7 @@ Under `~/.tincan` (or `$TINCAN_HOME`). Folders are 0700 and files 0600, re-appli
 | `shares/` | Committed-only snapshots of those folders, one per friend. |
 | `index.json` | One row per conversation, for the inbox and the hooks. |
 | `hooks/` | What the prompt hook last told each session (counts and ids). |
+| `trust-seen.json` | Friends, "always" answers and shared folders you were last told about, so the hooks can say when trust grew. |
 | `profile.md` | Your brief. |
 | `convs/` | One JSON file per conversation. |
 | `outbox/` | Undelivered messages per friend. |

@@ -118,3 +118,30 @@ test('a second question or a new report on the same conversation is news (round 
   conv('c00000000009', { status: 'closed', report: 'report two (the conversation came back and ended again)' })
   assert.match(prompt('s9').out, /new report/)
 })
+
+test('trust that grew outside Tincan\'s dialogs is told to the user once, as counts', () => {
+  prompt('t1') // whatever is there now is the baseline
+  const contacts = S.readJSON(S.P.contacts, {})
+  contacts[FRIEND] = { key: 'c'.repeat(64), added: S.now(), allow: { files: true } }
+  S.writeJSON(S.P.contacts, contacts)
+  S.writeJSON(S.P.shares, { [FRIEND]: ['~/code/api'] })
+  const r = prompt('t1')
+  assert.match(r.json.systemMessage, /1 friend\(s\) added or renamed, 1 "always" answer\(s\) turned on, 1 folder\(s\) newly shared/)
+  assert.ok(!r.json.hookSpecificOutput, 'not put into the agent\'s context')
+  assert.ok(!r.out.includes(FRIEND) && !r.out.includes('code/api'), 'no names or folders')
+  assert.equal(prompt('t1').out, '', 'said once')
+  assert.doesNotMatch(prompt('t2').out, /friend|always|folder/, 'and not again in another session')
+  // Taking trust back says nothing; giving it again is news again.
+  S.writeJSON(S.P.shares, {})
+  assert.equal(prompt('t1').out, '')
+  S.writeJSON(S.P.shares, { [FRIEND]: ['~/code/api'] })
+  assert.match(prompt('t1').json.systemMessage, /1 folder/)
+  // Session start says it too.
+  contacts[FRIEND].allow.review = true
+  S.writeJSON(S.P.contacts, contacts)
+  const s = run('session-start.js', 't3')
+  assert.match(s.json.systemMessage, /1 "always"/)
+  S.writeJSON(S.P.contacts, {})
+  S.writeJSON(S.P.shares, {})
+  prompt('t1')
+})
