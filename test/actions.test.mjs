@@ -128,6 +128,11 @@ test('accept: never into the home folder itself, a dot-folder under it, ~/Librar
     }
     assert.deepEqual(fs.readdirSync(path.join(home, '.claude', 'skills')), [], 'nothing reached the skills folder')
     assert.ok(fs.existsSync(path.join(dir, 'SKILL.md')), 'still in quarantine')
+    // A git project kept under a hidden folder is fine (the MCP layer asks about git projects),
+    // but a tool's config folder inside it is not.
+    fs.mkdirSync(path.join(home, '.apps', 'proj', '.git'), { recursive: true })
+    await assert.rejects(A.acceptHandoff({ id, dest: '~/.apps/proj/.claude/x', cwd }), /never go into/)
+    assert.equal(A.destRefusal(path.join(home, '.apps', 'proj', 'incoming')), null)
     // An ordinary folder under the home folder is fine.
     const r = await A.acceptHandoff({ id, dest: '~/code/incoming', cwd })
     assert.deepEqual(r.copied.sort(), ['SKILL.md', 'a.js'])
