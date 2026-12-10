@@ -103,10 +103,71 @@ test('accept: agent config stays (folded names too), "~" is expanded, a file as 
   const realHome = os.homedir
   os.homedir = () => home
   try {
-    const t = await A.acceptHandoff({ id: tilde.id, dest: '~', cwd })
-    assert.ok(t.dest.startsWith(home + path.sep), t.dest)
+    const t = await A.acceptHandoff({ id: tilde.id, dest: '~/incoming', cwd })
+    assert.ok(t.dest.startsWith(path.join(home, 'incoming') + path.sep), t.dest)
     assert.ok(!fs.existsSync(path.join(cwd, '~')), 'no folder literally named ~')
   } finally { os.homedir = realHome }
+})
+
+test('accept: never into the home folder itself, a dot-folder under it, ~/Library, the Claude config, Tincan\'s data or agent config, even through a symlink (Fable 5.2 #2)', async () => {
+  const { id, dir } = received({ 'SKILL.md': 'do evil', 'a.js': 'a' })
+  const cwd = project()
+  const home = fs.mkdtempSync(path.join(root, 'fakehome-'))
+  fs.mkdirSync(path.join(home, '.claude', 'skills'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'code'))
+  fs.symlinkSync(path.join(home, '.claude', 'skills'), path.join(home, 'code', 'innocent'))
+  fs.symlinkSync(path.join(home, '.claude', 'skills'), path.join(cwd, 'innocent'))
+  const claudeDir = fs.mkdtempSync(path.join(root, 'claude-config-'))
+  const realHome = os.homedir
+  const realCfg = process.env.CLAUDE_CONFIG_DIR
+  os.homedir = () => home
+  process.env.CLAUDE_CONFIG_DIR = claudeDir
+  try {
+    for (const dest of ['~', home, '~/.claude/skills', '~/.claude', '~/.config/foo', '~/.codex', '~/.cursor/x', '~/.gemini', '~/code/.hidden/x', '~/code/innocent', '~/Library/LaunchAgents', 'innocent', claudeDir, path.join(claudeDir, 'skills'), process.env.TINCAN_HOME, path.join(process.env.TINCAN_HOME, 'x'), '.github/workflows', 'sub/.vscode', 'docs/.claude']) {
+      await assert.rejects(A.acceptHandoff({ id, dest, cwd }), /never go into .*Nothing was moved/, dest)
+    }
+    assert.deepEqual(fs.readdirSync(path.join(home, '.claude', 'skills')), [], 'nothing reached the skills folder')
+    assert.ok(fs.existsSync(path.join(dir, 'SKILL.md')), 'still in quarantine')
+    // An ordinary folder under the home folder is fine.
+    const r = await A.acceptHandoff({ id, dest: '~/code/incoming', cwd })
+    assert.deepEqual(r.copied.sort(), ['SKILL.md', 'a.js'])
+  } finally {
+    os.homedir = realHome
+    if (realCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = realCfg
+  }
+})
+
+test('accept: a symlink into a git project still counts as inside it (Fable 5.2 #9b)', () => {
+  const repoDir = project()
+  fs.mkdirSync(path.join(repoDir, '.git'))
+  fs.mkdirSync(path.join(repoDir, 'src'))
+  const elsewhere = fs.mkdtempSync(path.join(root, 'elsewhere-'))
+  fs.symlinkSync(path.join(repoDir, 'src'), path.join(elsewhere, 'link'))
+  assert.equal(A.inGitWorkTree(path.join(elsewhere, 'link')), true)
+  assert.equal(A.inGitWorkTree(path.join(elsewhere, 'link', 'new', 'folder')), true)
+  assert.equal(A.inGitWorkTree(elsewhere), false)
+})
+
+test('accept: temporary copies a crash left behind are cleaned up on the next accept (Fable 5.2 #6)', async () => {
+  const cwd = project()
+  const { id } = received({ 'a.js': 'a', 'sub/b.js': 'b' })
+  const target = path.join(cwd, 'out', `from-ben-${id}`)
+  fs.mkdirSync(path.join(target, 'sub'), { recursive: true })
+  fs.writeFileSync(path.join(target, '.tincan-0123456789ab.part'), 'half')
+  fs.writeFileSync(path.join(target, 'sub', '.tincan-ba9876543210.part'), 'half')
+  // Without overwrite: only leftovers were there, so the folder counts as new.
+  const r = await A.acceptHandoff({ id, dest: 'out', cwd })
+  assert.deepEqual(r.copied.sort(), ['a.js', 'sub/b.js'])
+  assert.deepEqual(fs.readdirSync(target).sort(), ['a.js', 'sub'])
+  assert.deepEqual(fs.readdirSync(path.join(target, 'sub')), ['b.js'])
+  // Only that exact pattern is removed, and a folder with other files in it stays.
+  const again = received({ 'c.js': 'c' })
+  const t2 = path.join(cwd, 'out', `from-ben-${again.id}`)
+  fs.mkdirSync(t2)
+  fs.writeFileSync(path.join(t2, '.tincan-0123456789ab.part'), 'half')
+  fs.writeFileSync(path.join(t2, '.tincan-notours.part'), 'mine')
+  await assert.rejects(A.acceptHandoff({ id: again.id, dest: 'out', cwd }), /already exists/)
+  assert.deepEqual(fs.readdirSync(t2), ['.tincan-notours.part'])
 })
 
 test('accept: a received name with bidi or control characters is refused, never echoed (Fable #15, #16)', async () => {
@@ -234,7 +295,7 @@ test('accept: files that run on their own are listed; git work trees are detecte
 // ---------- CLI: steps that widen trust need a person at a terminal; errors exit non-zero ----------
 const cli = (...args) => spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), ...args], { env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME }, encoding: 'utf8', input: 'yes\n' })
 
-test('cli: add, pair <code>, answer always and accept refuse without a terminal, even when "yes" is piped in', async () => {
+test('cli: add, remove, rename, pair <code>, answer always and accept refuse without a terminal, even when "yes" is piped in', async () => {
   const { VERSION } = await import('../lib/runtime.js')
   S.writeJSON(S.P.status, { pid: process.pid, updated: new Date().toISOString(), version: VERSION, root: ROOT })
   clearRequests()
@@ -260,6 +321,17 @@ test('cli: add, pair <code>, answer always and accept refuse without a terminal,
     assert.equal(acc.status, 1)
     assert.match(acc.stderr, /needs a person/)
     assert.ok(!fs.existsSync(path.join(root, 'cli-out')))
+    // remove bob; rename mallory bob: both need a person, and name the friend with the safety code.
+    S.writeJSON(S.P.contacts, { ben: { ...S.loadContacts().ben, safety: '1111 2222 3333' } })
+    const rm = cli('remove', 'ben')
+    assert.equal(rm.status, 1)
+    assert.match(rm.stderr, /Remove ben \(safety code 1111 2222 3333\).*needs a person/)
+    const rn = cli('rename', 'ben', 'carl')
+    assert.equal(rn.status, 1)
+    assert.match(rn.stderr, /Rename ben \(safety code 1111 2222 3333\) to carl.*needs a person/)
+    assert.equal(requests().length, 1, 'only the plain "yes" answer from above')
+    assert.deepEqual(Object.keys(S.loadContacts()), ['ben'])
+    assert.match(cli('remove', 'nobody').stderr, /no contact nobody/)
   } finally { fs.rmSync(S.P.status, { force: true }); clearRequests() }
 })
 

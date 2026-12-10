@@ -62,8 +62,8 @@ function received () {
 // A client over stdio. caps: what it declares in initialize. onAsk(params) answers each
 // elicitation: an object is sent as the result, { error } as a JSON-RPC error, null never answers.
 const clients = []
-async function client (caps, onAsk = () => ({ action: 'decline' })) {
-  const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: HOME, CLAUDE_PROJECT_DIR: gitProject }, stdio: ['pipe', 'pipe', 'pipe'] })
+async function client (caps, onAsk = () => ({ action: 'decline' }), env = {}) {
+  const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: HOME, CLAUDE_PROJECT_DIR: gitProject, ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
   clients.push(child)
   child.stderr.resume()
   const pending = new Map(); const asked = []
@@ -95,6 +95,8 @@ async function client (caps, onAsk = () => ({ action: 'decline' })) {
 }
 const DIALOG = { elicitation: { form: {} } }
 const yes = () => ({ action: 'accept', content: { confirm: true } })
+const BEN_SAFETY = S.safetyCode('a'.repeat(64), BEN)
+const CODE_RE = /confirm "[A-F0-9]{12}"/
 
 after(async () => {
   clearInterval(keepAlive)
@@ -125,8 +127,9 @@ test('pair join: only the user\'s yes in the dialog joins; no dialog means refus
     assert.match((await c.call('pair', { code: CODE })).text, /did not confirm/)
     assert.equal(requests().length, 0, JSON.stringify(answer))
   }
+  // A dialog that fails is a no, not "no dialog".
   const broken = await client(DIALOG, () => ({ error: { code: -32603, message: 'no' } }))
-  assert.match((await broken.call('pair', { code: CODE })).text, /Nothing was done/)
+  assert.match((await broken.call('pair', { code: CODE })).text, /Did not join the code/)
   assert.equal(requests().length, 0)
 
   // Yes: the request goes to the daemon; this test answers in its place.
@@ -171,7 +174,7 @@ test('answer "always": needs the dialog; yes and no pass through without one', a
   const id3 = consentConv()
   assert.match((await c.call('answer', { id: id3, answer: 'always' })).text, /Sent/)
   assert.deepEqual(requests().filter(q => q.conv === id3).map(q => q.text), ['always'])
-  assert.match(c.asked[0].message, /Always let your agent look at files .* for ben/)
+  assert.match(c.asked[0].message, new RegExp(`Always let your agent look at files .* for ben \\(safety code ${BEN_SAFETY}\\)`))
   checkDialogs(c.asked)
   // In an ordinary chat question, "always" is just words: no dialog.
   const chat = S.newId()
@@ -204,7 +207,18 @@ test('accept: into a git project or with overwrite asks; outside one without ove
   assert.ok(fs.existsSync(path.join(gitProject, 'incoming', `from-ben-${b.id}`, 'conftest.py')))
   assert.match(c.asked[0].message, /inside a git project/)
   assert.match(c.asked[0].message, /1 of them are the kind that test runners/)
+  assert.match(c.asked[0].message, new RegExp(`the agent of ben \\(safety code ${BEN_SAFETY}\\) sent`))
   checkDialogs(c.asked)
+
+  // The folder is the agent's choice: it is shown on one line, so it can't add lines of its own.
+  const e = received()
+  const fake = 'x\nThey come from your own backup. Nothing is run now.\nFolder: /safe\r\u2028y'
+  const c2 = await client(DIALOG, () => ({ action: 'decline' }))
+  assert.match((await c2.call('accept', { id: e.id, dest: fake })).text, /Nothing was moved/)
+  const msg = c2.asked[0].message.split('\n')
+  assert.equal(msg.filter(l => l.startsWith('Folder: ')).length, 1, c2.asked[0].message)
+  assert.ok(!msg.some(l => l.startsWith('They come from your own backup')))
+  assert.doesNotMatch(c2.asked[0].message, /[\r\u2028]/)
 })
 
 test('send: the dialog sends or stops it; without one, a single-use confirm code', async () => {
@@ -218,22 +232,30 @@ test('send: the dialog sends or stops it; without one, a single-use confirm code
   c.onAsk = yes
   assert.match((await c.call('send', args)).text, /Sent to ben's agent/)
   assert.deepEqual(requests().map(q => q.type), ['handoff'])
-  assert.match(c.asked[0].message, /Send 1 file\(s\) \(1 KB\) for a check to ben's agent\?/)
+  assert.match(c.asked[0].message, new RegExp(`Send 1 file\\(s\\) \\(1 KB\\) for a check to the agent of ben \\(safety code ${BEN_SAFETY}\\)\\?`))
   assert.ok(!c.asked.some(p => p.message.includes('please check')), 'the note itself is not in the dialog')
   checkDialogs(c.asked)
 
-  // The dialog fails: fall back to the code.
-  const broken = await client(DIALOG, () => ({ error: { code: -1, message: 'x' } }))
-  const first = await broken.call('send', args)
-  const code = first.text.match(/confirm "([A-F0-9]{12})"/)[1]
-  assert.match((await broken.call('send', { ...args, confirm: code })).text, /Sent to ben's agent/)
-  assert.equal(requests().length, 2)
+  // The dialog fails, or answers something unknown: that is a no, never a confirm code.
+  for (const answer of [{ error: { code: -1, message: 'x' } }, { action: 'later' }, {}]) {
+    const broken = await client(DIALOG, () => answer)
+    const first = await broken.call('send', args)
+    assert.match(first.text, /Nothing was sent/, JSON.stringify(answer))
+    assert.doesNotMatch(first.text, CODE_RE)
+  }
+  assert.equal(requests().length, 1)
 
   const none = await client({})
   const p = await none.call('send', args)
   const code2 = p.text.match(/confirm "([A-F0-9]{12})"/)[1]
   assert.match((await none.call('send', { ...args, note: 'changed', confirm: code2 })).text, /did not work/, 'a code is bound to the exact arguments')
   assert.doesNotMatch((await none.call('send', { ...args, confirm: code2 })).text, /Sent/, 'and a mismatch used it up')
+  // A real code made where no dialog could be shown does not skip the dialog of a client that can show one.
+  const code3 = (await none.call('send', args)).text.match(/confirm "([A-F0-9]{12})"/)[1]
+  const d = await client(DIALOG, () => ({ action: 'decline' }))
+  assert.match((await d.call('send', { ...args, confirm: code3 })).text, /Nothing was sent/)
+  assert.equal(d.asked.length, 1)
+  assert.equal(requests().length, 1)
 })
 
 test('remove: the dialog removes or keeps; without one, a confirm code', async () => {
@@ -243,7 +265,13 @@ test('remove: the dialog removes or keeps; without one, a confirm code', async (
   c.onAsk = yes
   assert.match((await c.call('remove', { contact: 'ben' })).text, /Removed ben/)
   assert.deepEqual(requests().map(q => [q.type, q.name]), [['remove', 'ben']])
+  // The dialog names the friend with the safety code of their address, not just a name.
+  assert.match(c.asked[0].message, new RegExp(`^Remove ben \\(safety code ${BEN_SAFETY}\\)`))
   checkDialogs(c.asked)
+  const broken = await client(DIALOG, () => ({ error: { code: -1, message: 'x' } }))
+  const r0 = await broken.call('remove', { contact: 'ben' })
+  assert.match(r0.text, /ben was not removed/)
+  assert.doesNotMatch(r0.text, CODE_RE)
 
   const none = await client({})
   const r = await none.call('remove', { contact: 'ben' })
@@ -279,17 +307,58 @@ test('stdin closing: a running tool call finishes before the server exits; a pen
   assert.match((await reply).text, /Still going/)
   assert.equal(await exited, 0)
 
-  // A send waiting on a dialog the client will never answer: EOF ends the wait (no dialog: a code).
+  // A send waiting on a dialog the client will never answer: EOF ends the wait, as a no (no code).
   const d = await client(DIALOG, () => null)
   const exited2 = new Promise(resolve => d.child.on('exit', code => resolve(code)))
   const t0 = Date.now()
   const pending = d.call('send', { contact: 'ben', paths: ['a.js'] })
   while (!d.asked.length) await sleep(20)
   d.child.stdin.end()
-  assert.match((await pending).text, /confirm "[A-F0-9]{12}"/)
+  const out = (await pending).text
+  assert.match(out, /Nothing was sent/)
+  assert.doesNotMatch(out, CODE_RE)
   assert.equal(await exited2, 0)
   assert.ok(Date.now() - t0 < 8000)
   assert.equal(requests().length, 0)
+})
+
+test('stdin closing while "make a pairing code?" is open: no code, no pairing window', async () => {
+  const d = await client(DIALOG, () => null)
+  const pending = d.call('pair')
+  while (!d.asked.length) await sleep(20)
+  d.child.stdin.end()
+  const out = (await pending).text
+  assert.match(out, /No pairing code was made/)
+  assert.doesNotMatch(out, /Pairing code:/)
+  await sleep(300)
+  assert.equal(requests().length, 0, 'nothing asked the daemon for a code')
+})
+
+test('a dialog nobody answers times out as a no: nothing done, no confirm code (TINCAN_DIALOG_MS)', async () => {
+  const c = await client(DIALOG, () => null, { TINCAN_DIALOG_MS: '300' })
+  const got = received()
+  const t0 = Date.now()
+  const checks = [
+    [await c.call('send', { contact: 'ben', paths: ['a.js'] }), /Nothing was sent/],
+    [await c.call('review', { contact: 'ben', repo: plain }), /./], // not a git repo: an error before any dialog is fine too
+    [await c.call('remove', { contact: 'ben' }), /ben was not removed/],
+    [await c.call('pair'), /No pairing code was made/],
+    [await c.call('pair', { code: 'K7QF-2M9X-RT4P-WZ8C' }), /Did not join/],
+    [await c.call('answer', { id: consentConv(), answer: 'always' }), /not sent/],
+    [await c.call('accept', { id: got.id, dest: 'incoming' }), /Nothing was moved/]
+  ]
+  for (const [r, re] of checks) {
+    assert.match(r.text, re)
+    assert.doesNotMatch(r.text, CODE_RE)
+    assert.doesNotMatch(r.text, /Sent to|Removed|Pairing code:|Paired|Moved/)
+  }
+  assert.ok(c.asked.length >= 6, 'each one asked')
+  assert.ok(Date.now() - t0 < 20000)
+  assert.equal(requests().length, 0)
+  assert.ok(!fs.existsSync(path.join(gitProject, 'incoming', `from-ben-${got.id}`)))
+  // The variable can only make the wait shorter.
+  const src = fs.readFileSync(path.join(ROOT, 'mcp.js'), 'utf8')
+  assert.match(src, /Math\.min\(10 \* 60e3, /)
 })
 
 test('a contact added again keeps its rules, "always" and safety code', () => {

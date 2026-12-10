@@ -4,7 +4,8 @@ import path from 'node:path'
 import os from 'node:os'
 import readline from 'node:readline/promises'
 import * as A from './lib/actions.js'
-import { P, HOME, daemonRunning, loadContacts, ensureDirs, readJSON, clean } from './lib/store.js'
+import { P, HOME, daemonRunning, loadContacts, findContact, ensureDirs, readJSON, clean } from './lib/store.js'
+import { showName } from './lib/scan.js'
 import { ensureDaemon, stopDaemon, writeLauncher, daemonEnv, LAUNCHER } from './lib/runtime.js'
 
 const [cmd, ...args] = process.argv.slice(2)
@@ -39,8 +40,9 @@ const HELP = `tincan: your Claude Code talks to a friend's Claude Code, peer to 
 
   Only in Claude Code (they need a confirm step or a project folder):
   send (hand over files), review (get your branch reviewed).
-  Adding a friend, joining a pairing code, answering "always" and replacing files
-  ask you to type yes, so they only work in a terminal you are typing in.
+  Adding, removing or renaming a friend, joining a pairing code, answering "always"
+  and accepting files into a project or over existing ones ask you to type yes, so
+  they only work in a terminal you are typing in.
   Folders a friend may ask about: ${path.join(HOME, 'shares.json')} (or /tincan:share).
 
   Data: ${HOME}`
@@ -59,6 +61,9 @@ async function confirmByHand (what) {
     if (a.trim().toLowerCase() !== 'yes') die('Not confirmed. Nothing was done.')
   } finally { rl.close() }
 }
+
+// A friend as a confirmation names them: the name and the safety code of their address.
+const who = (name, key) => { const s = A.safetyOf(key); return clean(name).slice(0, 30) + (s ? ` (safety code ${s})` : '') }
 
 // Friend or model text for a terminal: no control, escape or bidi characters. Not a terminal
 // (an agent may be reading through Bash): also fenced as untrusted.
@@ -137,8 +142,21 @@ try {
       A.addContact(args[0], args[1]); console.log(`Added ${clean(args[0]).slice(0, 30)}.`); warnDaemon()
       break
     }
-    case 'remove': A.removeContact(args[0]); warnDaemon(); console.log(`Removed ${args[0]}.`); break
-    case 'rename': A.renameContact(args[0], args[1]); warnDaemon(); console.log(`Renamed ${args[0]} to ${args[1]}.`); break
+    // Removing and renaming change who a name means (remove bob, rename mallory to bob, and every
+    // later "bob" is Mallory), so they need a person too.
+    case 'remove': {
+      const c = findContact(String(args[0] || '')); if (!c) die('no contact ' + clean(args[0]).slice(0, 30))
+      await confirmByHand(`Remove ${who(c.name, c.key)}: their agent can no longer reach yours`)
+      A.removeContact(c.name); warnDaemon(); console.log(`Removed ${c.name}.`)
+      break
+    }
+    case 'rename': {
+      const c = findContact(String(args[0] || '')); if (!c) die('no contact ' + clean(args[0]).slice(0, 30))
+      const to = String(args[1] || '').replace(/[^\w.-]/g, '').slice(0, 30); if (!to) die('say the new name: tincan rename <name> <new-name>')
+      await confirmByHand(`Rename ${who(c.name, c.key)} to ${to}`)
+      A.renameContact(c.name, to); warnDaemon(); console.log(`Renamed ${c.name} to ${to}.`)
+      break
+    }
     case 'stats': console.log(JSON.stringify(A.stats(), null, 2)); break
     case 'contacts': {
       const cs = A.contacts(); if (!cs.length) console.log('No contacts yet. Pair first: tincan pair')
@@ -176,7 +194,7 @@ try {
       const text = args.slice(1).join(' ')
       // "always" to a yes / always / no question is a lasting permission for that friend.
       const conv = args[0] ? A.show(args[0]) : null
-      if (conv?.status === 'waiting' && conv.pending === 'consent' && A.isAlways(text)) await confirmByHand(`Answer "always" to ${clean(conv.peerName)}: your agent will do this for them from now on without asking you, until you run tincan revoke`)
+      if (conv?.status === 'waiting' && conv.pending === 'consent' && A.isAlways(text)) await confirmByHand(`Answer "always" to ${who(conv.peerName, conv.peer)}: your agent will do this for them from now on without asking you, until you run tincan revoke`)
       A.answer(args[0], text); warnDaemon(); console.log('Sent to your agent.')
       break
     }
@@ -185,7 +203,7 @@ try {
       const [id, dest] = args.filter(a => a !== '--overwrite')
       const p = await A.planAccept({ id, dest, cwd: process.cwd() })
       if (p.inGit || overwrite) {
-        await confirmByHand(`Copy ${p.plan.length} file(s) (${p.kb}) from ${clean(p.peerName)} into ${clean(p.target)}` +
+        await confirmByHand(`Copy ${p.plan.length} file(s) (${p.kb}) from ${who(p.peerName, p.peerKey)} into ${showName(p.target.replace(/[\r\n]+/g, ' '), 500)}` +
           (p.inGit ? '\nThat folder is inside a git project, where tests, builds and tools can run files on their own.' : '') +
           (p.risky.length ? `\n${p.risky.length} of them are the kind that test runners or build tools run automatically.` : '') +
           (overwrite ? '\nFiles already there with the same names will be replaced.' : ''))

@@ -254,6 +254,19 @@ test('ask and revoke check their arguments; status shows network and shares; con
   const s = (await c.call('status')).text
   assert.match(s, /^Network: (offline|behind|directly)/m)
   assert.match(s, /Shares \(.*\): .*shares\.json\. 0 friend\(s\) have shared folders\./)
+  // The unedited brief template: one helpful warning, said once.
+  assert.equal(s.match(/^Warning: your brief's never-share section lists no specific values yet; add the exact things/gm)?.length, 1, s)
+  assert.doesNotMatch(s, /names no specific values/)
+  const profile = path.join(HOME, 'profile.md')
+  const brief = fs.readFileSync(profile, 'utf8')
+  try {
+    fs.writeFileSync(profile, brief.replace('## My agent must never share', '## My agent must never share\n- Bank account: "9876543210"'))
+    assert.doesNotMatch((await c.call('status')).text, /Warning: .*never-share/, 'a value listed: no warning')
+    fs.writeFileSync(profile, '# My brief\n\n## About me\n- Name: x\n')
+    const none = (await c.call('status')).text
+    assert.match(none, /^Warning: /m, 'no section: briefCheck\'s own problem is shown')
+    assert.ok(!none.includes('9876543210'))
+  } finally { fs.writeFileSync(profile, brief) }
   fs.writeFileSync(path.join(HOME, 'shares.json'), '{ broken')
   try { assert.match((await c.call('status')).text, /Problem: .*not valid JSON.*nothing is shared/) } finally { fs.rmSync(path.join(HOME, 'shares.json')) }
 })
