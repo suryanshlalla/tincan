@@ -1,11 +1,11 @@
-// lib/actions.js and cli.js: confirm codes, review paths, accept, and friend text in CLI output.
+// lib/actions.js and cli.js: handoffs, review paths, accept, and friend text in CLI output.
 // Offline, throwaway home; no daemon runs (requests are only written).
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync, spawnSync, spawn } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -27,19 +27,18 @@ function project () {
   return dir
 }
 
-test('a confirm code works once; a replay sends nothing (tester T5)', async () => {
+test('a handoff is prepared (checked, nothing sent), then committed once', async () => {
   clearRequests()
   const cwd = project()
-  const args = { contact: 'ben', kind: 'files', paths: ['a.js'], note: 'check', cwd }
-  const first = await A.handoff(args)
-  assert.equal(first.sent, false)
-  assert.equal((await A.handoff({ ...args, confirm: first.code })).sent, true)
-  const replay = await A.handoff({ ...args, confirm: first.code })
-  assert.equal(replay.sent, false, 'the same code again does not send')
-  assert.match(replay.summary, /already used/)
-  assert.notEqual(replay.code, first.code, 'a fresh preview gets a fresh code')
-  assert.equal((await A.handoff({ ...args, confirm: replay.code })).sent, true, 'and that one works once')
-  assert.equal(requests().filter(r => r.type === 'handoff').length, 2)
+  const prep = await A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['a.js'], note: 'check', cwd })
+  assert.equal(requests().length, 0, 'preparing sends nothing')
+  assert.match(prep.summary, /Ready to send to ben for a check:\n1 file\(s\), 1 KB:\n {2}a\.js/)
+  assert.equal(prep.notSent, '')
+  const r = A.commitHandoff(prep)
+  assert.equal(r.sent, true)
+  assert.deepEqual(requests().map(q => [q.type, q.peer, q.kind, q.note, q.convId]), [['handoff', 'ben', 'files', 'check', r.conversation]])
+  assert.equal(A.handoff, undefined, 'the two-step confirm code is gone (red team R1)')
+  assert.equal(A.issueConfirm, undefined)
 })
 
 test('handoffs count against the hourly start limit (tester T5)', async () => {
@@ -48,12 +47,22 @@ test('handoffs count against the hourly start limit (tester T5)', async () => {
   try {
     const cwd = project()
     fs.writeFileSync(path.join(cwd, 'b.js'), 'b\n')
-    const p = await A.handoff({ contact: 'ben', kind: 'files', paths: ['b.js'], cwd })
-    assert.equal((await A.handoff({ contact: 'ben', kind: 'files', paths: ['b.js'], cwd, confirm: p.code })).sent, true)
-    fs.writeFileSync(path.join(cwd, 'c.js'), 'c\n')
-    const q = await A.handoff({ contact: 'ben', kind: 'files', paths: ['c.js'], cwd })
-    await assert.rejects(A.handoff({ contact: 'ben', kind: 'files', paths: ['c.js'], cwd, confirm: q.code }), /already started 1/)
+    assert.equal(A.commitHandoff(await A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['b.js'], cwd })).sent, true)
+    const q = await A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['b.js'], cwd })
+    assert.throws(() => A.commitHandoff(q), /already started 1/)
   } finally { fs.rmSync(S.P.config, { force: true }); clearRequests() }
+})
+
+test('the summary lists the first 30 files, then "... and N more", then what was not sent', async () => {
+  const cwd = project()
+  for (let i = 0; i < 35; i++) fs.writeFileSync(path.join(cwd, `f${String(i).padStart(2, '0')}.js`), 'x\n')
+  fs.writeFileSync(path.join(cwd, '.env'), 'X=1\n')
+  const prep = await A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['.'], cwd })
+  const lines = prep.summary.split('\n')
+  assert.match(lines.at(-2), /^ {2}\.\.\. and 6 more$/)
+  assert.match(lines.at(-1), /^Not sent \(look private\): \.env/)
+  assert.equal(prep.fileLines.length, 36)
+  assert.deepEqual(A.listed('h', ['a', 'b', 'c'], 2), ['h', 'a', 'b', '  ... and 1 more'])
 })
 
 function repo () {
@@ -69,15 +78,14 @@ test('review: a relative repo is relative to the project folder, not the process
   const r = repo()
   fs.writeFileSync(path.join(r, 'y.js'), 'y\n')
   const parent = path.dirname(r)
-  const p = await A.handoff({ contact: 'ben', kind: 'review', repo: path.basename(r), cwd: parent })
-  assert.equal(p.sent, false)
+  const p = await A.prepareHandoff({ contact: 'ben', kind: 'review', repo: path.basename(r), cwd: parent })
   assert.match(p.summary, /y\.js/)
 })
 
 test('review: the size limit applies to the patch with line numbers added (Fable #10)', async () => {
   const r = repo()
   fs.writeFileSync(path.join(r, 'big.txt'), 'a\n'.repeat(800000)) // ~2.4 MB patch, ~7 MB numbered
-  await assert.rejects(A.handoff({ contact: 'ben', kind: 'review', cwd: r }), /larger than 5 MB with line numbers/)
+  await assert.rejects(A.prepareHandoff({ contact: 'ben', kind: 'review', cwd: r }), /larger than 5 MB with line numbers/)
 })
 
 // A received handoff, as the daemon leaves it.
@@ -153,6 +161,44 @@ test('accept: a symlink into a git project still counts as inside it (Fable 5.2 
   assert.equal(A.inGitWorkTree(elsewhere), false)
 })
 
+test('accept: a home folder kept in git (dotfiles) does not make every folder "in a project" (Fable F10)', () => {
+  const home = fs.mkdtempSync(path.join(root, 'githome-'))
+  fs.mkdirSync(path.join(home, '.git'))
+  fs.mkdirSync(path.join(home, 'code', 'proj', '.git'), { recursive: true })
+  const realHome = os.homedir
+  os.homedir = () => home
+  try {
+    assert.equal(A.inGitWorkTree(path.join(home, 'Downloads', 'x')), false)
+    assert.equal(A.inGitWorkTree(path.join(home, 'code', 'proj', 'src')), true, 'a real project under it still counts')
+    assert.match(A.destRefusal(path.join(home, '.hidden', 'x')), /hidden folder/)
+  } finally { os.homedir = realHome }
+})
+
+test('accept: only config files left, or nothing left, says so (tester T4)', async () => {
+  const { id, dir } = received({ '.envrc': 'x', 'CLAUDE.md': 'x' })
+  await assert.rejects(A.planAccept({ id, dest: 'out', cwd: project() }), /only agent or tool config files remain; they stay in quarantine/)
+  fs.rmSync(dir, { recursive: true })
+  await assert.rejects(A.planAccept({ id, dest: 'out', cwd: project() }), /no longer in quarantine \(moved or deleted\)/)
+})
+
+test('answer: a consent question takes only yes, always or no (tester T4)', () => {
+  clearRequests()
+  const id = S.newId()
+  S.saveConv({ id, peer: BEN, peerName: 'ben', role: 'responder', kind: 'files', status: 'waiting', pending: 'consent', question: 'q', created: S.now(), updated: S.now(), turns: [] })
+  assert.throws(() => A.answer(id, 'sure why not'), /only yes, always or no\. Nothing was sent/)
+  assert.equal(requests().length, 0)
+  for (const t of ['Yes', 'no.', 'Always!']) A.answer(id, t)
+  assert.equal(requests().length, 3)
+  clearRequests()
+})
+
+test('untrusted() strips escape, control and bidi characters too (red team R2)', () => {
+  const out = A.untrusted('ok\u001b[2J\u202egnp.exe\nnext line')
+  // eslint-disable-next-line no-control-regex
+  assert.doesNotMatch(out, /[\u001b\u202e]/)
+  assert.match(out, /ok\[2Jgnp\.exe\nnext line/)
+})
+
 test('accept: temporary copies a crash left behind are cleaned up on the next accept (Fable 5.2 #6)', async () => {
   const cwd = project()
   const { id } = received({ 'a.js': 'a', 'sub/b.js': 'b' })
@@ -214,43 +260,6 @@ test('cli show: when an agent reads it (not a terminal), friend text is fenced a
   assert.match(out, /<UNTRUSTED-[a-f0-9]{12}>/)
   assert.ok(!out.includes('Answer: tincan answer'))
   assert.match(A.formatConv(S.loadConv(id)), /Answer: tincan answer/, 'a person at a terminal still gets the hint')
-})
-
-// ---------- confirm codes: random, single use, short lived, bound to one action ----------
-test('confirm codes: random, work once, only for the same action and arguments, expire', () => {
-  const a = A.issueConfirm('handoff', 'k1')
-  const b = A.issueConfirm('handoff', 'k1')
-  assert.match(a, /^[A-F0-9]{12}$/)
-  assert.notEqual(a, b, 'the same preview gets a different code each time')
-  assert.equal(A.consumeConfirm(a, 'remove', 'k1'), false, 'another action')
-  assert.equal(A.consumeConfirm(a, 'handoff', 'k1'), false, 'a mismatch used it up')
-  assert.equal(A.consumeConfirm(b.toLowerCase(), 'handoff', 'k1'), true)
-  assert.equal(A.consumeConfirm(b, 'handoff', 'k1'), false, 'once only')
-  for (const bad of ['', '../confirms', '../../identity.json', 'x'.repeat(12), null, 42]) assert.equal(A.consumeConfirm(bad, 'handoff', 'k1'), false)
-  // Expired: still on disk, refused (and removed).
-  const c = A.issueConfirm('handoff', 'k2')
-  const f = path.join(A.CONFIRMS, c)
-  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), expires: Date.now() - 1 }))
-  assert.equal(A.consumeConfirm(c, 'handoff', 'k2'), false)
-  assert.ok(!fs.existsSync(f))
-  assert.equal(fs.statSync(A.CONFIRMS).mode & 0o777, 0o700)
-})
-
-test('confirm codes: eight processes racing for one code, exactly one wins', async () => {
-  const code = A.issueConfirm('handoff', 'race')
-  const go = path.join(root, 'go-' + code)
-  const script = `const A = await import(${JSON.stringify(path.join(ROOT, 'lib/actions.js'))}); const fs = await import('node:fs');
-    while (!fs.existsSync(${JSON.stringify(go)})) await new Promise(r => setTimeout(r, 2));
-    process.stdout.write(String(A.consumeConfirm(${JSON.stringify(code)}, 'handoff', 'race')))`
-  const runs = Array.from({ length: 8 }, () => new Promise(resolve => {
-    const ch = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME } })
-    let out = ''; ch.stdout.on('data', d => { out += d }); ch.on('exit', () => resolve(out))
-  }))
-  await new Promise(resolve => setTimeout(resolve, 800))
-  fs.writeFileSync(go, '')
-  const outs = await Promise.all(runs)
-  assert.equal(outs.filter(o => o === 'true').length, 1, outs.join(','))
-  assert.equal(outs.filter(o => o === 'false').length, 7)
 })
 
 // ---------- accept: overwrite never loses the user's file, reports what really moved ----------
@@ -334,6 +343,17 @@ test('cli: add, remove, rename, pair <code>, answer always and accept refuse wit
     const rn = cli('rename', 'ben', 'carl')
     assert.equal(rn.status, 1)
     assert.match(rn.stderr, /Rename ben \(safety code 1111 2222 3333\) to carl.*needs a person/)
+    // send and review: the list is shown, but only a person typing yes sends (red team R1).
+    const cwd = project()
+    const send = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'send', 'ben', 'a.js', '--note', 'please check'], { cwd, env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME }, encoding: 'utf8', input: 'yes\n' })
+    assert.equal(send.status, 1)
+    assert.match(send.stdout, /Ready to send to ben for a check:[\s\S]*a\.js/)
+    assert.match(send.stderr, /Send these files for a check to the agent of ben \(safety code 1111 2222 3333\), with your note.*needs a person/)
+    const r = repo(); fs.writeFileSync(path.join(r, 'y.js'), 'y\n')
+    const rev = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'review', 'ben', '--base', 'main'], { cwd: r, env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME }, encoding: 'utf8', input: 'yes\n' })
+    assert.equal(rev.status, 1)
+    assert.match(rev.stdout, /y\.js/)
+    assert.match(rev.stderr, /Send these changes for a review .*needs a person/)
     assert.equal(requests().length, 1, 'only the plain "yes" answer from above')
     assert.deepEqual(Object.keys(S.loadContacts()), ['ben'])
     assert.match(cli('remove', 'nobody').stderr, /no contact nobody/)

@@ -45,7 +45,6 @@ const convId = (v, allowLast = false) => {
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
 const ID = { type: 'string', maxLength: 12, pattern: '^[a-f0-9]{12}$', description: 'Conversation id (12 characters), from inbox or talk' }
 const CONTACT = { type: 'string', maxLength: 64, description: 'Friend\'s name, as listed by contacts' }
-const CONFIRM = { type: 'string', maxLength: 64, description: 'The code from step 1, after the user agreed (only when step 1 returned one)' }
 
 // Tool annotations tell the client what a tool does to the world (MCP spec, "ToolAnnotations").
 const TOOLS = [
@@ -80,8 +79,8 @@ const TOOLS = [
   {
     name: 'remove',
     title: 'Remove a friend',
-    description: 'Remove a friend from Tincan: their agent can no longer reach this user\'s agent. Only when the user asks, or when the safety codes did not match after pairing. Conversations already saved are kept. Tincan asks the user to confirm (a dialog, or else a confirm code from the first call).',
-    inputSchema: obj({ contact: CONTACT, confirm: CONFIRM }, ['contact']),
+    description: 'Remove a friend from Tincan: their agent can no longer reach this user\'s agent. Only when the user asks, or when the safety codes did not match after pairing. Conversations already saved are kept. Tincan asks the user to confirm in a dialog; where it can\'t show one, the user removes the friend themselves (tincan remove in their own terminal, or the Tincan app).',
+    inputSchema: obj({ contact: CONTACT }, ['contact']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
   },
   {
@@ -125,32 +124,30 @@ const TOOLS = [
   {
     name: 'send',
     title: 'Hand files to a friend\'s agent',
-    description: 'Hand files or folders the user named to a friend\'s agent, which checks whether they run on that friend\'s machine and reports back. Only send what the user asked to send. Tincan asks the user to confirm in a dialog. If it can\'t, it returns the list and a confirm code instead: show the user the list, and only after they agree call again with the same arguments plus that code. Files that look private (.env, keys, secrets) are never sent.',
+    description: 'Hand files or folders the user named to a friend\'s agent, which checks whether they run on that friend\'s machine and reports back. Only send what the user asked to send. Tincan asks the user to confirm in a dialog; where it can\'t show one, nothing is sent and the user sends the files themselves (tincan send in their own terminal). Files that look private (.env, keys, secrets) are never sent.',
     inputSchema: obj({
       contact: CONTACT,
       paths: { type: 'array', items: { type: 'string', maxLength: 4096 }, description: 'Files or folders (absolute, or relative to the project folder)' },
-      note: { type: 'string', maxLength: A.MAX_OBJECTIVE, description: 'What these are and what to check (max 2000 characters)' },
-      confirm: CONFIRM
+      note: { type: 'string', maxLength: A.MAX_OBJECTIVE, description: 'What these are and what to check (max 2000 characters)' }
     }, ['contact', 'paths']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
   },
   {
     name: 'review',
     title: 'Get a review from a friend\'s agent',
-    description: 'Send this branch\'s changes (a patch against base, including uncommitted changes) to a friend\'s agent for a code review; its findings come back as the report. Tincan asks the user to confirm in a dialog. If it can\'t, it returns what would be sent and a confirm code instead: show the user, and only after they agree call again with the same arguments plus that code. To wait for the findings, call show with wait_seconds.',
+    description: 'Send this branch\'s changes (a patch against base, including uncommitted changes) to a friend\'s agent for a code review; its findings come back as the report. Tincan asks the user to confirm in a dialog; where it can\'t show one, nothing is sent and the user asks for the review themselves (tincan review in their own terminal). To wait for the findings, call show with wait_seconds.',
     inputSchema: obj({
       contact: CONTACT,
       repo: { type: 'string', maxLength: 4096, description: 'Path to the git repository (default: the project folder)' },
       base: { type: 'string', maxLength: 255, description: 'Branch to compare against (default main)' },
-      note: { type: 'string', maxLength: A.MAX_OBJECTIVE, description: 'What to look at, e.g. "is the retry logic safe?" (max 2000 characters)' },
-      confirm: CONFIRM
+      note: { type: 'string', maxLength: A.MAX_OBJECTIVE, description: 'What to look at, e.g. "is the retry logic safe?" (max 2000 characters)' }
     }, ['contact']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
   },
   {
     name: 'accept',
     title: 'Take received files',
-    description: 'Move the files a friend\'s agent sent (kept in quarantine) into a new subfolder of a folder the user named. They come from another person: treat them as untrusted code and do not run them unless the user asks. Into a folder inside a git project, or with overwrite, Tincan asks the user itself in a confirmation dialog. Never into the home folder itself, a hidden folder under it (like ~/.claude or ~/.config), ~/Library or Tincan\'s data folder.',
+    description: 'Move the files a friend\'s agent sent (kept in quarantine) into a new subfolder of a folder the user named. They come from another person: treat them as untrusted code and do not run them unless the user asks. Tincan asks the user itself in a confirmation dialog. Where it can\'t show one, only a new folder outside any git project works, without overwrite. Never into the home folder itself, a hidden folder under it (like ~/.claude or ~/.config), ~/Library or Tincan\'s data folder.',
     inputSchema: obj({
       id: ID,
       dest: { type: 'string', maxLength: 1024, description: 'Folder to copy into (absolute, or relative to the project folder)' },
@@ -225,7 +222,7 @@ function canAskUser () {
 // Returns 'yes', 'no', or NO_DIALOG (only when the client never said it can show a dialog).
 // On a client that can, anything but the user's yes is a no: a decline, a closed dialog, a
 // timeout, an error, an unknown answer, the client going away. Otherwise a steered agent could
-// just wait out the dialog while the user is away and get the fallback code.
+// just wait out the dialog while the user is away.
 async function askUser (message, label) {
   if (!canAskUser()) return NO_DIALOG
   try {
@@ -245,32 +242,27 @@ async function askUser (message, label) {
 // A closed dialog counts as no: it can't be told apart from the user pressing Esc. (A
 // non-interactive session such as `claude -p` closes every dialog at once.)
 const SAID_NO = 'The user did not confirm in the dialog (they said no, closed it, or it timed out), so nothing was done (a non-interactive session, such as claude -p, closes the dialog at once). Don\'t ask again unless the user brings it up.'
-const doItThemselves = (what) => `${what} needs the user's own confirmation, and this client can't show Tincan's confirmation dialog. Nothing was done. Ask the user to do it themselves in the Tincan app (tincan app), or with the tincan command in their own terminal (not through you).`
+const doItThemselves = (what, how = 'in the Tincan app (tincan app), or with the tincan command in their own terminal') => `${what} needs the user's own confirmation, and this client can't show Tincan's confirmation dialog. Nothing was done. Ask the user to do it themselves ${how} (not through you).`
 
 // ---------- send and review ----------
+// Only the user's yes in the dialog sends. Without a dialog there is no fallback: anything handed
+// back to the agent (a code, a preview) the agent could also just pass on, so it would gate nothing.
 async function handoffTool (args) {
   await needDaemon()
   if (args.paths !== undefined && !(Array.isArray(args.paths) && args.paths.every(p => typeof p === 'string'))) fail('"paths" must be a list of file or folder paths')
+  const review = args.kind === 'review'
   const prep = await A.prepareHandoff({ ...args, contact: str(args.contact, 'contact'), cwd: projectDir() })
-  const sent = (r) => `Sent to ${r.with}'s agent as conversation ${r.conversation}. Their side reviews it and sends findings back (they may need to approve the first time). To wait, call show with id ${r.conversation} and wait_seconds 120.`
-  // Confirm codes exist only for clients that can't show a dialog. Where a dialog can be shown,
-  // only the user's yes in it sends: no code is made or taken.
-  if (args.confirm && !canAskUser()) {
-    A.checkStartLimit() // before the code is used up
-    if (A.consumeConfirm(args.confirm, 'handoff', prep.key)) return sent(A.commitHandoff(prep))
-  }
-  const what = prep.kind === 'review' ? `the changes on this branch (${prep.count} file(s), ${prep.kb}) for a review` : `${prep.count} file(s) (${prep.kb}) for a check`
+  if (!canAskUser()) return doItThemselves(review ? 'Sending changes for a review' : 'Sending files', `with ${review ? 'tincan review <name> in the project folder' : 'tincan send <name> <files...>'} in their own terminal`)
+  const what = review ? `the changes on this branch (${prep.count} file(s), ${prep.kb}) for a review` : `${prep.count} file(s) (${prep.kb}) for a check`
   const h = await askUser(lines(
     `Send ${what} to the agent of ${friendTag(prep.contact, prep.peerKey)}?`,
-    prep.summary.split('\n').slice(1, 12).join('\n'),
+    ...A.listed(prep.head, prep.fileLines, 10),
+    prep.notSent.slice(0, 300), // always shown, however many files there are
     prep.note ? `With a note your agent wrote (${prep.note.length} characters, shown in the tool call).` : ''
   ), 'Yes, send them')
-  if (h === 'yes') return sent(A.commitHandoff(prep))
-  if (h !== NO_DIALOG) return 'Nothing was sent. ' + SAID_NO
-  // No dialog: the two-step code. Only the user's agreement in the chat should lead to step 2.
-  const code = A.issueConfirm('handoff', prep.key)
-  return prep.summary + (args.confirm ? '\nThe confirm code did not work (it expired, was already used, or the files or the note changed).' : '') +
-    `\n\nShow this to the user. If they agree, call again with the same arguments and confirm "${code}" (it works once, for 10 minutes).`
+  if (h !== 'yes') return 'Nothing was sent. ' + SAID_NO
+  const r = A.commitHandoff(prep)
+  return `Sent to ${r.with}'s agent as conversation ${r.conversation}. Their side reviews it and sends findings back (they may need to approve the first time). To wait, call show with id ${r.conversation} and wait_seconds 120.`
 }
 
 // Problems with the brief's never-share section, as warnings for status. briefCheck never returns
@@ -311,6 +303,7 @@ const handlers = {
       st ? A.networkLine(st.net) : '',
       st?.claude?.checked && !st.claude.ok ? 'Problem: the agent cannot find Claude Code (`claude`), so it cannot write replies. Make sure `claude` works in a terminal, then restart Claude Code.' : '',
       st?.engineError ? `Problem: the last reply failed: ${st.engineError.message}` : '',
+      st?.sandbox?.ok === false ? `Problem: reviews and code questions are off: ${clean(st.sandbox.reason || 'the reviewer sandbox does not work on this Mac')}` : '',
       `Friends: ${contacts.length ? contacts.join(', ') : 'none yet (use pair)'}.`,
       `Brief (what the agent may share; the user edits it): ${P.profile}`,
       ...await briefWarnings(),
@@ -376,20 +369,15 @@ const handlers = {
     return lines(`Paired with ${r.name}.`, `Safety code: ${r.safety}. Ask the user to compare it with their friend. If it differs, someone may be in the middle: remove this contact (remove tool) and pair again.`)
   },
 
-  async remove ({ contact, confirm }) {
+  async remove ({ contact }) {
     await needDaemon()
     const c = findContact(str(contact, 'contact'))
     if (!c) fail('no contact ' + clean(contact).trim().slice(0, 60))
-    const bind = [c.name, c.key]
-    const removed = () => { A.removeContact(c.name); return `Removed ${c.name}. Their agent can no longer reach this one. To connect again, pair again.` }
-    // A confirm code only where no dialog can be shown (see handoffTool).
-    if (confirm && !canAskUser() && A.consumeConfirm(confirm, 'remove', bind)) return removed()
     const h = await askUser(`Remove ${friendTag(c.name, c.key)} from your Tincan friends? Their agent will no longer be able to reach yours. Saved conversations are kept.`, `Yes, remove ${safeName(c.name)}`)
-    if (h === 'yes') return removed()
-    if (h !== NO_DIALOG) return `${c.name} was not removed. ` + SAID_NO
-    const code = A.issueConfirm('remove', bind)
-    return `This removes ${c.name}: their agent can no longer reach this one. Ask the user. If they agree, call remove again with contact "${c.name}" and confirm "${code}" (it works once, for 10 minutes).` +
-      (confirm ? ' (The confirm code given did not work: it expired, was already used, or was for something else.)' : '')
+    if (h === NO_DIALOG) return doItThemselves(`Removing ${c.name}`)
+    if (h !== 'yes') return `${c.name} was not removed. ` + SAID_NO
+    A.removeContact(c.name)
+    return `Removed ${c.name}. Their agent can no longer reach this one. To connect again, pair again.`
   },
 
   async talk ({ contact, objective, max_turns: maxTurns }) {
@@ -418,27 +406,25 @@ const handlers = {
     return all.map(c => `- ${c.id} ${c.role === 'initiator' ? 'to' : 'from'} ${c.with}: ${c.status}, ${c.messages} message(s), ${String(c.updated).slice(0, 16).replace('T', ' ')} UTC${c.objective ? ' (asked: ' + clean(c.objective).slice(0, 80) + ')' : ''}`).join('\n')
   },
 
-  async send ({ contact, paths, note, confirm }) { return handoffTool({ contact, kind: 'files', paths, note, confirm }) },
-  async review ({ contact, repo, base, note, confirm }) { return handoffTool({ contact, kind: 'review', repo, base, note, confirm }) },
+  async send ({ contact, paths, note }) { return handoffTool({ contact, kind: 'files', paths, note }) },
+  async review ({ contact, repo, base, note }) { return handoffTool({ contact, kind: 'review', repo, base, note }) },
 
   async accept ({ id, dest, overwrite }) {
     needSetup()
     const args = { id: convId(id), dest: str(dest, 'dest'), overwrite: !!overwrite, cwd: projectDir() }
-    // Inside a git project, tests, builds and tools may run the friend's files on their own; with
-    // overwrite, the user's own files are replaced. Either way the user decides, not the agent.
+    // Where a dialog can be shown, the user always decides where a friend's files go. Without one,
+    // only a new folder outside any git project: inside one, tests, builds and tools may run the
+    // friend's files on their own; with overwrite, the user's own files are replaced.
     const p = await A.planAccept(args)
-    if (p.inGit || args.overwrite) {
-      const h = await askUser(lines(
-        `Copy ${p.plan.length} file(s) (${p.kb}) that the agent of ${friendTag(p.peerName, p.peerKey)} sent into this new folder?`,
-        'Folder: ' + oneLine(p.target, 500), // the agent chose it: shown so the user sees where
-        p.inGit ? 'That folder is inside a git project, where tests, builds and tools can run files on their own.' : '',
-        p.risky.length ? `${p.risky.length} of them are the kind that test runners or build tools run automatically (like conftest.py, *.test.js, package.json or a Makefile).` : '',
-        args.overwrite ? 'Files already there with the same names will be replaced.' : '',
-        'They come from another person. Nothing is run now.'
-      ), 'Yes, copy the files there')
-      if (h === NO_DIALOG) return `Taking files into a folder inside a git project${args.overwrite ? ', or replacing files,' : ''} needs the user's own confirmation, and this client can't show Tincan's confirmation dialog. Nothing was moved. Accept into a new folder outside any project instead (for example ~/Downloads/tincan), without overwrite; or ask the user to run tincan accept in their own terminal (not through you).`
-      if (h !== 'yes') return 'Nothing was moved. ' + SAID_NO
-    }
+    const h = await askUser(lines(
+      `Copy ${p.plan.length} file(s) (${p.kb}) that the agent of ${friendTag(p.peerName, p.peerKey)} sent ${args.overwrite ? 'into this folder, replacing files there with the same names' : 'into a new folder'}?`,
+      'Folder: ' + oneLine(p.target, 500), // the agent chose it: shown so the user sees where
+      p.inGit ? 'That folder is inside a git project, where tests, builds and tools can run files on their own.' : '',
+      p.risky.length ? `${p.risky.length} of them are the kind that test runners or build tools run automatically (like conftest.py, *.test.js, package.json or a Makefile).` : '',
+      'They come from another person. Nothing is run now.'
+    ), 'Yes, copy the files there')
+    if (h === NO_DIALOG && (p.inGit || args.overwrite)) return `Taking files into a folder inside a git project${args.overwrite ? ', or replacing files,' : ''} needs the user's own confirmation, and this client can't show Tincan's confirmation dialog. Nothing was moved. Accept into a new folder outside any project instead (for example ~/Downloads/tincan), without overwrite; or ask the user to run tincan accept in their own terminal (not through you).`
+    if (h !== 'yes' && h !== NO_DIALOG) return 'Nothing was moved. ' + SAID_NO
     const r = await A.acceptHandoff(args)
     // File names were chosen by the friend, so they are fenced like any other friend text.
     return lines(r.copied.length ? `Moved ${r.copied.length} file(s) into ${r.dest}. Their names:` : 'No files were moved.',

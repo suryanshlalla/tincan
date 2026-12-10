@@ -108,12 +108,6 @@ test('contact lookups are not fooled by names like constructor, toString and __p
   assert.deepEqual(S.loadContacts(), {})
 })
 
-test('lockDown also locks confirms.json (single-use confirm codes)', () => {
-  fs.writeFileSync(S.P.confirms, '{}', { mode: 0o644 })
-  S.lockDown()
-  assert.equal(fs.statSync(S.P.confirms).mode & 0o777, 0o600)
-})
-
 test('lockDown changes nothing when TINCAN_HOME is the home folder or above it', () => {
   const user = path.join(root, 'u'); fs.mkdirSync(path.join(user, '.tincan'), { recursive: true })
   assert.equal(S.unsafeHome(user, user), true, 'the home folder itself')

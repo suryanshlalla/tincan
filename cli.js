@@ -8,7 +8,8 @@ import { P, HOME, daemonRunning, loadContacts, findContact, ensureDirs, readJSON
 import { showName } from './lib/scan.js'
 import { ensureDaemon, stopDaemon, writeLauncher, daemonEnv, LAUNCHER } from './lib/runtime.js'
 
-const [cmd, ...args] = process.argv.slice(2)
+const argv = process.argv.slice(2)
+const cmd = argv[0]
 
 const HELP = `tincan: your Claude Code talks to a friend's Claude Code, peer to peer.
 
@@ -32,17 +33,22 @@ const HELP = `tincan: your Claude Code talks to a friend's Claude Code, peer to 
   tincan answer <id> "<answer>"    answer when your agent needs you
   tincan accept <id> <folder> [--overwrite]
                                    take files a friend sent out of quarantine
+  tincan send <name> <files...> [--note "..."]
+                                   hand files to a friend's agent for a check
+  tincan review <name> [--base <branch>] [--note "..."]
+                                   get this branch reviewed by a friend's agent
+                                   (run it in the project folder; base: main)
   tincan end <id>                  end a conversation and get the report
   tincan list                      list conversations
   tincan show [id|last]            transcript + report
   tincan status                    daemon, queue
   tincan brief                     open your brief (what your agent may share)
 
-  Only in Claude Code (they need a confirm step or a project folder):
-  send (hand over files), review (get your branch reviewed).
-  Adding, removing or renaming a friend, joining a pairing code, answering "always"
-  and accepting files into a project or over existing ones ask you to type yes, so
-  they only work in a terminal you are typing in.
+  tincan help (or --help, -h)      this help
+
+  Adding, removing or renaming a friend, joining a pairing code, answering "always",
+  sending files or changes, and accepting files into a project or over existing ones
+  ask you to type yes, so they only work in a terminal you are typing in.
   Folders a friend may ask about: ${path.join(HOME, 'shares.json')} (or /tincan:share).
 
   Data: ${HOME}`
@@ -53,8 +59,9 @@ const die = (msg) => { throw new Error(msg) }
 // Steps that widen trust (a new friend, a lasting "always", files put into a project or over
 // existing ones) need a person. The plugin puts this command on the coding agent's PATH, and text
 // a friend or a web page wrote can steer that agent; its shell has no terminal, so this refuses.
-async function confirmByHand (what) {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) die(`${what}: this needs a person typing in a terminal (or use the Tincan app: tincan app). Nothing was done.`)
+// inApp: the Tincan app can do it too (it can't add by address, send or accept files).
+async function confirmByHand (what, inApp = true) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) die(`${what}: this needs a person typing in a terminal${inApp ? ' (or use the Tincan app: tincan app)' : ''}. Nothing was done.`)
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
   try {
     const a = await rl.question(`${what}.\nType yes to continue: `)
@@ -88,10 +95,34 @@ function openFile (url) {
   console.log(`Open this in your browser: ${url}`)
 }
 
+// Each command's options; the ones in VALUE take the next argument. Anything else that looks like
+// an option is refused before anything runs (an unknown flag must never be ignored: once
+// "uninstall --help" uninstalled). Commands in NO_ARGS take nothing at all.
+const FLAGS = { talk: ['--turns'], accept: ['--overwrite'], send: ['--note'], review: ['--base', '--note'] }
+const VALUE = new Set(['--turns', '--note', '--base'])
+const NO_ARGS = new Set(['start', 'stop', 'install', 'uninstall', 'whoami', 'contacts', 'stats', 'list', 'status', 'app', 'brief'])
+const isFlag = (a) => /^--?[A-Za-z][\w-]*$/.test(a)
+function parseArgs (cmd, rest) {
+  const pos = []; const opt = {}
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]
+    if (!isFlag(a)) { pos.push(a); continue }
+    if (!(FLAGS[cmd] || []).includes(a)) die(`unknown option ${clean(a).slice(0, 30)} for tincan ${clean(cmd).slice(0, 20)}. Nothing was done. See: tincan --help`)
+    if (!VALUE.has(a)) { opt[a.slice(2)] = true; continue }
+    if (i + 1 >= rest.length) die(`${a} needs a value. Nothing was done.`)
+    opt[a.slice(2)] = rest[++i]
+  }
+  if (NO_ARGS.has(cmd) && pos.length) die(`tincan ${cmd} takes no arguments. Nothing was done. See: tincan --help`)
+  return { args: pos, opt }
+}
+
 const LABEL = 'com.tincan.daemon'
 const PLIST = path.join(os.homedir(), 'Library/LaunchAgents', LABEL + '.plist')
 
 try {
+  // Help anywhere wins, before any command runs.
+  if (argv.some(a => a === '--help' || a === '-h')) { console.log(HELP); process.exit(0) }
+  const { args, opt } = parseArgs(cmd, argv.slice(1))
   switch (cmd) {
     case 'init': {
       const r = A.init(args[0])
@@ -138,7 +169,7 @@ try {
     }
     case 'add': {
       if (!/^[a-f0-9]{64}$/.test(String(args[1] || ''))) die('address must be 64 hex characters (from `tincan whoami` on their Mac)')
-      await confirmByHand(`Add ${clean(args[0]).slice(0, 30)} as a Tincan friend (address ${args[1].slice(0, 16)}...): their agent can then message yours`)
+      await confirmByHand(`Add ${clean(args[0]).slice(0, 30)} as a Tincan friend (address ${args[1].slice(0, 16)}...): their agent can then message yours`, false)
       A.addContact(args[0], args[1]); console.log(`Added ${clean(args[0]).slice(0, 30)}.`); warnDaemon()
       break
     }
@@ -164,9 +195,7 @@ try {
       break
     }
     case 'talk': {
-      const ti = args.indexOf('--turns'); let turns
-      if (ti !== -1) { turns = args[ti + 1]; args.splice(ti, 2) }
-      const r = A.talk(args[0], args.slice(1).join(' '), turns); warnDaemon()
+      const r = A.talk(args[0], args.slice(1).join(' '), opt.turns); warnDaemon()
       console.log(`Started conversation ${r.conversation} with ${r.with}'s agent. Follow it: tincan show ${r.conversation}`)
       break
     }
@@ -199,20 +228,32 @@ try {
       break
     }
     case 'accept': {
-      const overwrite = args.includes('--overwrite')
-      const [id, dest] = args.filter(a => a !== '--overwrite')
+      const overwrite = !!opt.overwrite
+      const [id, dest] = args
       const p = await A.planAccept({ id, dest, cwd: process.cwd() })
       if (p.inGit || overwrite) {
         await confirmByHand(`Copy ${p.plan.length} file(s) (${p.kb}) from ${who(p.peerName, p.peerKey)} into ${showName(p.target.replace(/[\r\n]+/g, ' '), 500)}` +
           (p.inGit ? '\nThat folder is inside a git project, where tests, builds and tools can run files on their own.' : '') +
           (p.risky.length ? `\n${p.risky.length} of them are the kind that test runners or build tools run automatically.` : '') +
-          (overwrite ? '\nFiles already there with the same names will be replaced.' : ''))
+          (overwrite ? '\nFiles already there with the same names will be replaced.' : ''), false)
       }
       const r = await A.acceptHandoff({ id, dest, overwrite, cwd: process.cwd() })
       console.log(`Moved ${r.copied.length} file(s) into ${r.dest}:`)
       console.log(friendText(r.copied.join('\n')))
       if (r.risky.length) console.log('Careful: these can run on their own when you run tests, builds or tools in a folder above them. Read them first:\n' + friendText(r.risky.join('\n')))
       if (r.kept.length) console.log('Left in quarantine (they would configure an AI agent or tool):\n' + friendText(r.kept.join('\n')))
+      break
+    }
+    // Sending files or changes to a friend: the list is shown, then a person types yes.
+    case 'send': case 'review': {
+      const kind = cmd === 'review' ? 'review' : 'files'
+      if (!args[0]) die(`say who to send to: tincan ${cmd} <name>${kind === 'files' ? ' <files...>' : ''}`)
+      if (kind === 'review' && args.length > 1) die('tincan review takes one name; run it in the project folder. Nothing was done.')
+      const prep = await A.prepareHandoff({ contact: args[0], kind, paths: args.slice(1), base: opt.base, note: opt.note, cwd: process.cwd() })
+      console.log(prep.summary)
+      await confirmByHand(`Send ${kind === 'review' ? 'these changes for a review' : 'these files for a check'} to the agent of ${who(prep.contact, prep.peerKey)}` + (prep.note ? ', with your note' : ''), false)
+      const r = A.commitHandoff(prep); warnDaemon()
+      console.log(`Sent to ${r.with}'s agent as conversation ${r.conversation}. Follow it: tincan show ${r.conversation}`)
       break
     }
     case 'end': A.end(args[0]); warnDaemon(); console.log('Ending; the report follows shortly.'); break
@@ -262,7 +303,7 @@ try {
       fs.rmSync(PLIST, { force: true }); console.log('Removed the background daemon. Your address and contacts are kept.')
       break
     }
-    case undefined: case 'help': case '--help': case '-h': console.log(HELP); break
+    case undefined: case 'help': console.log(HELP); break
     default: console.error(`Unknown command: ${clean(cmd).slice(0, 40)}\n`); console.error(HELP); process.exitCode = 1
   }
 } catch (e) {

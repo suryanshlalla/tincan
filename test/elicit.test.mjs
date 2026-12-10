@@ -1,12 +1,12 @@
 // Human gates: steps that widen trust ask the user through MCP elicitation (a dialog the agent
-// never sees), and refuse or fall back to a confirm code when the client can't show one.
+// never sees), and refuse when the client can't show one (no confirm codes: red team R1).
 // The test plays the client, answering the server's elicitation requests on stdin.
 // Throwaway home; no real daemon: a status file makes the server think one runs, and the
 // requests it drops are read back here.
 //   node --test test/elicit.test.mjs
 import { test, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,7 +28,8 @@ const resetContacts = () => S.writeJSON(S.P.contacts, { ben: { key: BEN, proto: 
 resetContacts()
 
 // "A daemon is running": this process's pid, fresh every few seconds.
-const fakeStatus = () => S.writeJSON(S.P.status, { pid: process.pid, updated: new Date().toISOString(), version: VERSION, root: ROOT, online: [] })
+let extraStatus = {}
+const fakeStatus = () => S.writeJSON(S.P.status, { pid: process.pid, updated: new Date().toISOString(), version: VERSION, root: ROOT, online: [], ...extraStatus })
 fakeStatus()
 const keepAlive = setInterval(fakeStatus, 5000)
 
@@ -183,7 +184,7 @@ test('answer "always": needs the dialog; yes and no pass through without one', a
   assert.equal(c.asked.length, 1)
 })
 
-test('accept: into a git project or with overwrite asks; outside one without overwrite does not', async () => {
+test('accept: a dialog always asks; without one, only a new folder outside a git project', async () => {
   const none = await client({})
   const a = received()
   const r = await none.call('accept', { id: a.id, dest: 'incoming' }) // relative to the project, which is a git work tree
@@ -200,7 +201,15 @@ test('accept: into a git project or with overwrite asks; outside one without ove
     const c = await client(DIALOG, () => answer)
     assert.match((await c.call('accept', { id: b.id, dest: 'incoming' })).text, /Nothing was moved/)
     assert.ok(!fs.existsSync(path.join(gitProject, 'incoming')))
+    // Outside a git project, without overwrite, the dialog still asks (red team R4).
+    assert.match((await c.call('accept', { id: b.id, dest: path.join(plain, 'other') })).text, /Nothing was moved/)
+    assert.ok(!fs.existsSync(path.join(plain, 'other')))
+    assert.match(c.asked[1].message, /sent into a new folder\?/)
+    assert.doesNotMatch(c.asked[1].message, /git project/)
   }
+  const ow = await client(DIALOG, () => ({ action: 'decline' }))
+  await ow.call('accept', { id: b.id, dest: plain, overwrite: true })
+  assert.match(ow.asked[0].message, /sent into this folder, replacing files there with the same names\?/)
   const c = await client(DIALOG, yes)
   const ok = await c.call('accept', { id: b.id, dest: 'incoming' })
   assert.match(ok.text, /Moved 2 file\(s\)/)
@@ -221,14 +230,15 @@ test('accept: into a git project or with overwrite asks; outside one without ove
   assert.doesNotMatch(c2.asked[0].message, /[\r\u2028]/)
 })
 
-test('send: the dialog sends or stops it; without one, a single-use confirm code', async () => {
+test('send: the dialog sends or stops it; without one, nothing is sent and no code is given (red team R1)', async () => {
   const c = await client(DIALOG, () => ({ action: 'decline' }))
   const args = { contact: 'ben', paths: ['a.js'], note: 'please check' }
   assert.match((await c.call('send', args)).text, /Nothing was sent/)
   assert.equal(requests().length, 0)
-  // A made-up code does not get past the dialog, and the decline gives no code either.
-  assert.match((await c.call('send', { ...args, confirm: 'ABCDEF123456' })).text, /Nothing was sent/)
-  assert.equal(requests().length, 0)
+  // There is no confirm argument any more.
+  const bad = await c.call('send', { ...args, confirm: 'ABCDEF123456' })
+  assert.ok(bad.isError)
+  assert.match(bad.text, /unknown argument "confirm"/)
   c.onAsk = yes
   assert.match((await c.call('send', args)).text, /Sent to ben's agent/)
   assert.deepEqual(requests().map(q => q.type), ['handoff'])
@@ -236,7 +246,7 @@ test('send: the dialog sends or stops it; without one, a single-use confirm code
   assert.ok(!c.asked.some(p => p.message.includes('please check')), 'the note itself is not in the dialog')
   checkDialogs(c.asked)
 
-  // The dialog fails, or answers something unknown: that is a no, never a confirm code.
+  // The dialog fails, or answers something unknown: that is a no.
   for (const answer of [{ error: { code: -1, message: 'x' } }, { action: 'later' }, {}]) {
     const broken = await client(DIALOG, () => answer)
     const first = await broken.call('send', args)
@@ -245,20 +255,40 @@ test('send: the dialog sends or stops it; without one, a single-use confirm code
   }
   assert.equal(requests().length, 1)
 
+  // No dialog: send and review refuse, however often they are called, and point at the CLI.
+  for (const f of fs.readdirSync(S.P.requests)) fs.rmSync(path.join(S.P.requests, f))
   const none = await client({})
-  const p = await none.call('send', args)
-  const code2 = p.text.match(/confirm "([A-F0-9]{12})"/)[1]
-  assert.match((await none.call('send', { ...args, note: 'changed', confirm: code2 })).text, /did not work/, 'a code is bound to the exact arguments')
-  assert.doesNotMatch((await none.call('send', { ...args, confirm: code2 })).text, /Sent/, 'and a mismatch used it up')
-  // A real code made where no dialog could be shown does not skip the dialog of a client that can show one.
-  const code3 = (await none.call('send', args)).text.match(/confirm "([A-F0-9]{12})"/)[1]
-  const d = await client(DIALOG, () => ({ action: 'decline' }))
-  assert.match((await d.call('send', { ...args, confirm: code3 })).text, /Nothing was sent/)
-  assert.equal(d.asked.length, 1)
-  assert.equal(requests().length, 1)
+  for (let i = 0; i < 2; i++) {
+    const r = await none.call('send', args)
+    assert.match(r.text, /Sending files needs the user's own confirmation.*Nothing was done.*tincan send <name> <files\.\.\.> in their own terminal/)
+    assert.doesNotMatch(r.text, CODE_RE)
+    assert.doesNotMatch(r.text, /a\.js/, 'no preview for the agent to pass on')
+  }
+  const repo = path.join(root, 'repo'); fs.mkdirSync(repo)
+  const git = (...a) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe' })
+  git('init', '-q', '-b', 'main'); git('config', 'user.email', 't@example.com'); git('config', 'user.name', 'T')
+  fs.writeFileSync(path.join(repo, 'x.js'), 'x\n'); git('add', '.'); git('commit', '-qm', 'one'); git('checkout', '-qb', 'feature')
+  fs.writeFileSync(path.join(repo, 'y.js'), 'y\n')
+  assert.match((await none.call('review', { contact: 'ben', repo })).text, /Sending changes for a review needs the user's own confirmation.*tincan review/)
+  assert.equal(requests().length, 0)
 })
 
-test('remove: the dialog removes or keeps; without one, a confirm code', async () => {
+test('send dialog: the first 10 files, "... and N more", and always what was not sent (Fable F8)', async () => {
+  const dir = path.join(gitProject, 'many'); fs.mkdirSync(dir)
+  for (let i = 0; i < 14; i++) fs.writeFileSync(path.join(dir, `f${String(i).padStart(2, '0')}.js`), 'x\n')
+  fs.writeFileSync(path.join(dir, '.env'), 'X=1\n')
+  try {
+    const c = await client(DIALOG, () => ({ action: 'decline' }))
+    await c.call('send', { contact: 'ben', paths: ['many'] })
+    const msg = c.asked[0].message.split('\n')
+    assert.equal(msg.filter(l => /^ {2}many\/f\d\d\.js/.test(l)).length, 10, c.asked[0].message)
+    assert.ok(msg.includes('  ... and 4 more'), c.asked[0].message)
+    assert.match(msg.at(-1), /^Not sent \(look private\): many\/\.env/)
+    assert.ok(msg.at(-1).length <= 300)
+  } finally { fs.rmSync(dir, { recursive: true }) }
+})
+
+test('remove: the dialog removes or keeps; without one, the user does it themselves', async () => {
   const c = await client(DIALOG, () => ({ action: 'cancel' }))
   assert.match((await c.call('remove', { contact: 'ben' })).text, /ben was not removed/)
   assert.equal(requests().length, 0)
@@ -274,12 +304,24 @@ test('remove: the dialog removes or keeps; without one, a confirm code', async (
   assert.doesNotMatch(r0.text, CODE_RE)
 
   const none = await client({})
-  const r = await none.call('remove', { contact: 'ben' })
-  const code = r.text.match(/confirm "([A-F0-9]{12})"/)[1]
+  for (let i = 0; i < 2; i++) {
+    const r = await none.call('remove', { contact: 'ben' })
+    assert.match(r.text, /Removing ben needs the user's own confirmation.*Nothing was done/)
+    assert.doesNotMatch(r.text, CODE_RE)
+  }
+  assert.ok((await none.call('remove', { contact: 'ben', confirm: 'ABCDEF123456' })).isError, 'no confirm argument any more')
   assert.equal(requests().length, 1)
-  assert.match((await none.call('remove', { contact: 'ben', confirm: code })).text, /Removed ben/)
-  assert.equal(requests().length, 2)
-  assert.doesNotMatch((await none.call('remove', { contact: 'ben', confirm: code })).text, /Removed/, 'a code works once')
+})
+
+test('status says when reviews and code questions are off because the sandbox fails (Fable F4)', async () => {
+  const c = await client({})
+  assert.doesNotMatch((await c.call('status')).text, /reviews and code questions are off/)
+  extraStatus = { sandbox: { ok: false, sandboxed: false, reason: 'sandbox-exec \u001b[2Jfailed' } }
+  fakeStatus()
+  try {
+    const t = (await c.call('status')).text
+    assert.match(t, /Problem: reviews and code questions are off: sandbox-exec \[2Jfailed/)
+  } finally { extraStatus = {}; fakeStatus() }
 })
 
 test('show and inbox never put a ready-made answer command near friend text; list with limit null lists', async () => {
