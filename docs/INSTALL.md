@@ -43,13 +43,18 @@ Your friend needs steps 1 and 2 done first. Get on a call.
 
 ## 4. Use it
 
-Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version his project uses." Your agent talks to theirs and writes you a report. When it needs a decision, your next Claude Code session tells you.
+Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version his project uses." Your agent talks to theirs and writes you a report. When a report arrives or your agent needs a decision, Claude Code tells you at your next prompt (counts and conversation ids only).
 
-- `/tincan:review` sends your branch for review. `/tincan:send` hands over files. Each handoff asks you yes, always or no, until you answer always for that friend and kind (files or review).
+- `/tincan:ask` asks a friend's code a question. It is answered from folders your friend shares with you, with file and line.
+- `/tincan:share` picks the folders a friend's agent may answer questions from. Folders must be inside a git repository; only committed files are used. The list lives in `~/.tincan/shares.json`.
+- `/tincan:review` sends your branch for review. `/tincan:send` hands over files. Each handoff, and each question about your code, asks you yes, always or no, until you answer always for that friend and kind (files, review or ask).
+- To take back "always" or a share: ask Claude to revoke it, or run `tincan revoke <name> [ask|review|files|share|all]`. `contacts` shows what is set to always.
 - `/tincan:open` opens the local app in your browser.
 - `/tincan:always-on` (macOS) keeps Tincan reachable from login, even before you open Claude Code.
 
 `tincan` commands such as `tincan stop` work in Claude Code's shell while the plugin is enabled.
+
+If a friend can't reach you, ask Claude for the Tincan status. The network line says whether this machine is reachable, behind a normal NAT, behind a strict NAT, or offline. `contacts` shows when each friend was last seen and which Tincan version they run.
 
 ## Updating
 

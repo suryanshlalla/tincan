@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+      # Unit tests use throwaway homes and fake engines; the test that needs the real `claude` CLI skips itself when it is absent.
+      - run: npm test
+      - run: npm run lint
+      - run: npm audit --omit=dev --audit-level=high
+      # The Inspector needs Node 22.23.4+ (or 24.22.1+), so it runs on the Node 22 jobs only.
+      - name: MCP Inspector smoke test
+        if: matrix.node == 22
+        shell: bash
+        run: |
+          export TINCAN_HOME="$(mktemp -d)"
+          # grep reads everything (no -q): an early exit would SIGPIPE npx and fail the step under pipefail.
+          npx --yes @modelcontextprotocol/inspector@2.18.0 --cli node mcp.js --method tools/list | grep '"name": "status"' >/dev/null

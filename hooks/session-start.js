@@ -7,8 +7,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 try {
+  let input = {}
+  try { if (!process.stdin.isTTY) input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}') } catch {}
   const { loadIdentity } = await import('../lib/store.js')
-  const { inbox } = await import('../lib/actions.js')
   const out = (context, message) => {
     process.stdout.write(JSON.stringify({
       hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
@@ -28,14 +29,10 @@ try {
     process.exit(0)
   }
 
-  const b = inbox()
-  const parts = []
-  // Only counts and ids: even friend names are chosen by the friend, so they stay out of this context.
-  if (b.needsYou.length) parts.push(`${b.needsYou.length} question(s) waiting for the user (conversation ${b.needsYou.map(c => c.id).join(', ')})`)
-  if (b.newReports.length) parts.push(`${b.newReports.length} new report(s)`)
-  if (!parts.length) process.exit(0)
-  const summary = parts.join('; ')
-  out(`Tincan: ${summary}. Use the Tincan inbox and show tools to read them, and tell the user.`, `Tincan: ${summary}.`)
+  // Everything waiting, said once; recorded for this session so the prompt hook doesn't repeat it.
+  const { notice } = await import('../lib/notice.js')
+  const summary = notice(input?.session_id, { onlyNew: false })
+  if (summary) out(`Tincan: ${summary}. Use the Tincan inbox and show tools to read them, and tell the user.`, `Tincan: ${summary}.`)
 } catch {
   // Not set up correctly, or the data folder is unreadable: say nothing.
 }

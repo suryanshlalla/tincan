@@ -1,13 +1,17 @@
 {
   "name": "tincan",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Your Claude Code talks to a friend's Claude Code. Peer to peer, no server, no account.",
   "type": "module",
   "bin": { "tincan": "./cli.js" },
   "engines": { "node": ">=20" },
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
-  "scripts": { "test": "node --test test/*.test.mjs" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "coverage": "node --test --experimental-test-coverage test/*.test.mjs",
+    "lint": "sh scripts/lint.sh"
+  },
   "dependencies": {
     "b4a": "1.9.1",
     "hypercore-crypto": "3.7.0",

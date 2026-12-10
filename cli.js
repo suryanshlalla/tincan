@@ -23,6 +23,9 @@ const HELP = `tincan: your Claude Code talks to a friend's Claude Code, peer to 
   tincan remove <name>             remove a contact (their agent can no longer reach yours)
   tincan stats                     usage numbers (they never leave this machine)
   tincan talk <name> "<what to find out or agree>" [--turns N]
+  tincan ask <name> "<question>"   ask a friend's code (folders they share with you)
+  tincan revoke <name> [what]      take back "always" and/or shared folders for a friend;
+                                   what: all (default), share, ask, review, files
   tincan app                       open the app (chat window)
   tincan answer <id> "<answer>"    answer when your agent needs you
   tincan end <id>                  end a conversation and get the report
@@ -30,6 +33,10 @@ const HELP = `tincan: your Claude Code talks to a friend's Claude Code, peer to 
   tincan show [id|last]            transcript + report
   tincan status                    daemon, queue
   tincan brief                     open your brief (what your agent may share)
+
+  Only in Claude Code (they need a confirm step or a project folder):
+  send (hand over files), review (get your branch reviewed), accept (take received files).
+  Folders a friend may ask about: ${path.join(HOME, 'shares.json')} (or /tincan:share).
 
   Data: ${HOME}`
 
@@ -104,7 +111,7 @@ try {
     case 'stats': console.log(JSON.stringify(A.stats(), null, 2)); break
     case 'contacts': {
       const cs = A.contacts(); if (!cs.length) console.log('No contacts yet. Pair first: tincan pair')
-      for (const c of cs) console.log(`${c.online ? '●' : '○'} ${c.name.padEnd(16)} ${c.address.slice(0, 16)}...`)
+      for (const c of cs) console.log(`${c.online ? '●' : '○'} ${c.name.padEnd(16)} ${c.address.slice(0, 16)}...  ${c.online ? 'online' : c.lastSeen ? 'last seen ' + A.ago(c.lastSeen) : 'not seen yet'}${c.always.length ? '  always: ' + c.always.join(', ') : ''}`)
       break
     }
     case 'talk': {
@@ -112,6 +119,16 @@ try {
       if (ti !== -1) { turns = args[ti + 1]; args.splice(ti, 2) }
       const r = A.talk(args[0], args.slice(1).join(' '), turns); warnDaemon()
       console.log(`Started conversation ${r.conversation} with ${r.with}'s agent. Follow it: tincan show ${r.conversation}`)
+      break
+    }
+    case 'ask': {
+      const r = await A.ask(args[0], args.slice(1).join(' ')); warnDaemon()
+      console.log(`Asked ${r.with}'s code as conversation ${r.conversation}. ${r.with} may need to approve the first question. Follow it: tincan show ${r.conversation}`)
+      break
+    }
+    case 'revoke': {
+      const r = A.revoke(args[0], args[1]); warnDaemon()
+      console.log(r.what === 'share' ? `No folders are shared with ${r.with} any more.` : r.what === 'all' ? `Took back "always" and shared folders for ${r.with}.` : `"always" for ${r.what} is off for ${r.with}; the next one asks you first.`)
       break
     }
     case 'app': {
@@ -131,7 +148,12 @@ try {
       for (const c of cs) console.log(`${c.id}  ${c.status.padEnd(6)} ${c.role === 'initiator' ? '→' : '←'} ${c.with.padEnd(14)} ${String(c.messages).padStart(2)} msgs  ${(c.objective || '').slice(0, 50)}`)
       break
     }
-    case 'show': { const c = A.show(args[0]); console.log(c ? A.formatConv(c) : 'Not found.'); break }
+    case 'show': {
+      const c = A.show(args[0])
+      // Not a terminal (an agent may be reading through Bash): fence the friend's words, no ready-made answer command.
+      console.log(!c ? 'Not found.' : process.stdout.isTTY ? A.formatConv(c) : A.untrusted(A.formatConv(c, { hint: false }), 24000))
+      break
+    }
     case 'status': console.log(JSON.stringify(A.status(), null, 2)); break
     case 'brief': ensureDirs(); console.log(P.profile); if (process.platform === 'darwin') await openWith('open', ['-t', P.profile], P.profile); break
     case 'install': {

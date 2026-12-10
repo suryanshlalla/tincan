@@ -43,6 +43,13 @@ function client () {
 const status = () => { try { return JSON.parse(fs.readFileSync(path.join(HOME, 'status.json'), 'utf8')) } catch { return null } }
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+// Poll instead of a fixed sleep: wait until there are n new stray replies (or time runs out).
+async function strays (before, n, ms = 5000) {
+  const until = Date.now() + ms
+  while (c.stray.length - before < n && Date.now() < until) await sleep(20)
+  await sleep(50) // a little longer, to catch replies that should not be there
+  return c.stray.slice(before)
+}
 
 const c = client()
 after(async () => {
@@ -65,7 +72,7 @@ test('initialize negotiates the protocol version', async () => {
 test('tools/list describes every tool properly', async () => {
   const { result } = await c.request('tools/list', {})
   const names = result.tools.map(t => t.name).sort()
-  assert.deepEqual(names, ['accept', 'answer', 'contacts', 'end', 'inbox', 'list', 'pair', 'remove', 'review', 'send', 'setup', 'show', 'status', 'talk'])
+  assert.deepEqual(names, ['accept', 'answer', 'ask', 'contacts', 'end', 'inbox', 'list', 'pair', 'remove', 'review', 'revoke', 'send', 'setup', 'show', 'status', 'talk'])
   for (const t of result.tools) {
     assert.equal(t.inputSchema.type, 'object', t.name)
     assert.equal(t.inputSchema.additionalProperties, false, t.name)
@@ -81,8 +88,7 @@ test('JSON-RPC errors', async () => {
   const before = c.stray.length
   c.raw('{not json')
   c.raw(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: {} }))
-  await sleep(300)
-  const added = c.stray.slice(before)
+  const added = await strays(before, 1)
   assert.equal(added.length, 1, 'only the parse error gets a reply; notifications get none')
   assert.equal(added[0].error.code, -32700)
   assert.equal(added[0].id, null)
@@ -96,8 +102,7 @@ test('JSON-RPC batches get one array of replies', async () => {
     { jsonrpc: '2.0', id: 'b2', method: 'nope' }
   ]))
   c.raw('[]')
-  await sleep(500)
-  const got = c.stray.slice(before)
+  const got = await strays(before, 2)
   assert.equal(got.length, 2)
   const batch = got.find(Array.isArray)
   assert.ok(batch, 'a batch is answered with one array')
@@ -200,6 +205,29 @@ test('inbox, contacts, talk and show with no friends', async () => {
   assert.match((await c.call('send', { contact: 'bob', paths: ['x.py'] })).text, /no contact "bob"/)
   assert.match((await c.call('send', { contact: 'bob', paths: 'x.py' })).text, /must be a list/)
   assert.match((await c.call('accept', { id: 'aaaaaaaaaaaa', dest: '/tmp/x' })).text, /no received files/)
+})
+
+test('ask and revoke check their arguments; status shows network and shares; contacts show "always"', async () => {
+  assert.match((await c.call('ask', { contact: 'bob', question: 'what is the timeout?' })).text, /no contact "bob"/)
+  assert.match((await c.call('ask', { contact: 'bob' })).text, /"question" is required/)
+  assert.match((await c.call('revoke', { contact: 'bob' })).text, /no contact "bob"/)
+  assert.match((await c.call('revoke', { contact: 'bob', what: 'everything' })).text, /must be one of: all, share, ask, review, files/)
+  const contacts = path.join(HOME, 'contacts.json')
+  fs.writeFileSync(contacts, JSON.stringify({ bob: { key: 'b'.repeat(64), caps: ['xfer'], agent: 'tincan/0.6.1', allow: { review: true } }, dan: { key: 'd'.repeat(64) } }))
+  try {
+    assert.match((await c.call('ask', { contact: 'bob', question: 'q?' })).text, /bob's Tincan is older/)
+    const r = await c.call('ask', { contact: 'dan', question: 'is AKIA' + 'ABCDEFGHIJKLMNOP right?' })
+    assert.equal(r.isError, true)
+    assert.match(r.text, /contains an AWS access key id; leave it out/)
+    const list = (await c.call('contacts')).text
+    assert.match(list, /- bob: offline, not seen yet, Tincan 0\.6\.1, safety code .*always allowed: review/)
+    assert.match(list, /- dan: .*always allowed: nothing/)
+  } finally { fs.rmSync(contacts, { force: true }) }
+  const s = (await c.call('status')).text
+  assert.match(s, /^Network: (offline|behind|directly)/m)
+  assert.match(s, /Shares \(.*\): .*shares\.json\. 0 friend\(s\) have shared folders\./)
+  fs.writeFileSync(path.join(HOME, 'shares.json'), '{ broken')
+  try { assert.match((await c.call('status')).text, /Problem: .*not valid JSON.*nothing is shared/) } finally { fs.rmSync(path.join(HOME, 'shares.json')) }
 })
 
 test('pair makes a fresh 16-character code every time', async () => {

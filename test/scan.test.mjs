@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { safeRelPath, collectFiles, scanFiles, scanText, makePatch, LIMITS } from '../lib/scan.js'
+import { safeRelPath, collectFiles, scanFiles, scanText, makePatch, LIMITS, isAgentConfig, nameRefusal, showName } from '../lib/scan.js'
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-scan-test-')))
 after(() => fs.rmSync(ROOT, { recursive: true, force: true }))
@@ -189,16 +189,16 @@ const refusedFor = (content, opts) => {
 }
 
 const SECRETS = {
-  'private key': '-----BEGIN RSA PRIVATE KEY-----\nabc\n',
-  'openssh key': '-----BEGIN OPENSSH PRIVATE KEY-----',
-  'pgp key': '-----BEGIN PGP PRIVATE KEY BLOCK-----',
-  'plain private key': '-----BEGIN PRIVATE KEY-----',
-  aws: 'key = AKIAIOSFODNN7EXAMPLE',
+  'private key': '-----BEGIN RSA ' + 'PRIVATE KEY-----\nabc\n',
+  'openssh key': '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----',
+  'pgp key': '-----BEGIN PGP ' + 'PRIVATE KEY BLOCK-----',
+  'plain private key': '-----BEGIN ' + 'PRIVATE KEY-----',
+  aws: 'key = AKIA' + 'IOSFODNN7EXAMPLE',
   ghp: 'token ghp_' + 'a'.repeat(36),
   gho: 'gho_' + 'B'.repeat(36),
   ghs: 'ghs_' + '1'.repeat(36),
   pat: 'github_pat_' + 'x'.repeat(40),
-  slack: 'xoxb-1234567890-abcdefghij',
+  slack: 'xoxb-' + '1234567890-abcdefghij',
   google: 'AIza' + 'a'.repeat(35),
   openai: 'sk-' + 'a'.repeat(30),
   anthropic: 'sk-ant-api03-' + 'Ab_-'.repeat(10),
@@ -238,10 +238,10 @@ test('scanFiles scans binary and UTF-16 files too, and keeps size limits', () =>
   const d = tmp()
   const clean = write(d, 'img.bin', Buffer.from([0, 1, 2, 3, 255, 254, 0, 7]))
   assert.equal(scanFiles([{ abs: clean, rel: 'img.bin', size: 8 }]).ok.length, 1)
-  const bin = Buffer.concat([Buffer.from([0, 1, 2, 3]), Buffer.from('AKIAIOSFODNN7EXAMPLE')])
+  const bin = Buffer.concat([Buffer.from([0, 1, 2, 3]), Buffer.from('AKIA' + 'IOSFODNN7EXAMPLE')])
   const abs = write(d, 'key.bin', bin)
   assert.equal(scanFiles([{ abs, rel: 'key.bin', size: bin.length }]).ok.length, 0, 'a key inside a binary file is found')
-  const u16 = write(d, 'notes.txt', Buffer.from('aws AKIAIOSFODNN7EXAMPLE', 'utf16le'))
+  const u16 = write(d, 'notes.txt', Buffer.from('aws AKIA' + 'IOSFODNN7EXAMPLE', 'utf16le'))
   assert.match(scanFiles([{ abs: u16, rel: 'notes.txt', size: 1 }]).refused[0].reason, /AWS/)
   const zw = write(d, 'zw.txt', 'AKIAIOSF\u200BODNN7EXAMPLE')
   assert.equal(scanFiles([{ abs: zw, rel: 'zw.txt', size: 1 }]).ok.length, 0, 'a key split by an invisible character is found')
@@ -363,7 +363,7 @@ test('makePatch: excludes sensitive-named files from patch and file list', async
 
 test('makePatch: refuses a secret in the patch without echoing it', async () => {
   const d = repo()
-  const key = 'AKIAIOSFODNN7EXAMPLE'
+  const key = 'AKIA' + 'IOSFODNN7EXAMPLE'
   write(d, 'conf.js', `const k = '${key}'\n`)
   await assert.rejects(makePatch(d), err => /AWS access key/.test(err.message) && !err.message.includes(key))
 })
@@ -494,4 +494,43 @@ test('a single file inside a credentials folder is refused by its real location'
   const r = scanFiles(files)
   assert.equal(r.ok.length, 0)
   assert.match(r.refused[0].reason, /sensitive folder/)
+})
+
+// ---------- v0.7 review fixes ----------
+// Secret-shaped fixtures are split with + so the pre-commit secret check passes on this file.
+
+test('safeRelPath refuses control, line-separator and bidi characters; showName escapes them (Fable #15, tester T8)', () => {
+  for (const ch of ['‮', '⁦', '\u0085', '\u009b', ' ', ' ', '​', '﻿', '\n', '\r']) {
+    assert.throws(() => safeRelPath('a' + ch + 'b.txt'), /control or invisible/, JSON.stringify(ch))
+  }
+  assert.equal(safeRelPath('café/naïve.txt'), 'café/naïve.txt')
+  assert.equal(showName('evil‮txt.exe\nNot sent: fake'), 'evil\\u202etxt.exe\\u000aNot sent: fake')
+  assert.equal(showName('x'.repeat(500)).length, 200)
+})
+
+test('agent and tool config is recognised, also through Unicode folding (Fable #15, tester T6)', () => {
+  for (const p of ['.cursorrules', 'sub/GEMINI.md', '.codex/config.toml', '.windsurfrules', '.aider.conf.yml', '.claude-plugin/plugin.json',
+    '.yarnrc.yml', '.npmrc', '.gemini/settings.json', 'CLAUDE.md', '.mcp.json', '.claude/settings.json', '.github/workflows/x.yml']) {
+    assert.ok(isAgentConfig(p), p)
+  }
+  // ſ (long s) folds to s and the Kelvin sign to k on a case-insensitive disk.
+  for (const p of ['.mcp.jſon', 'AGENTſ.md', '.claude/Keys', 'CLAUDE.ｍd']) assert.ok(isAgentConfig(p), JSON.stringify(p))
+  for (const p of ['src/app.js', 'README.md', 'docs/claude-notes.md', 'mcp.json.example']) assert.ok(!isAgentConfig(p), p)
+})
+
+test('more credential files and secret shapes are refused (tester T7)', () => {
+  for (const n of ['.git-credentials', 'x/.pgpass', 'kubeconfig', 'credentials']) assert.ok(nameRefusal(n), n)
+  assert.equal(scanText('aws_secret_access_key = ' + 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1'), 'an AWS secret access key')
+  assert.equal(scanText('url: https://deploy:' + 'hunter2secret@git.example.com/repo.git'), 'a URL with a password')
+  assert.equal(scanText('postgres://app:' + 's3cr3t-Pw@db.internal:5432/app'), 'a URL with a password')
+  // Placeholders in docs are fine.
+  for (const t of ['https://user:password@example.com', 'postgres://u:${DB_PASS}@db/x', 'https://me:<token>@host', 'https://a:****@h', 'http://example.com/a@b']) assert.equal(scanText(t), null, t)
+})
+
+test('scanFiles returns the hash of the bytes it scanned (Fable #18)', async () => {
+  const d = tmp()
+  const abs = write(d, 'a.txt', 'hello')
+  const { ok } = scanFiles([{ rel: 'a.txt', abs }])
+  const crypto = await import('node:crypto')
+  assert.equal(ok[0].sha256, crypto.createHash('sha256').update('hello').digest('hex'))
 })

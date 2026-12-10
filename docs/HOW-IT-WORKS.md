@@ -7,14 +7,15 @@ For engineers.
 | Piece | File | Job |
 | --- | --- | --- |
 | MCP server | `mcp.js` | Stdio JSON-RPC server that Claude Code starts. Exposes the tools. Starts the daemon if needed. Wraps all friend text as untrusted before it reaches your main agent. |
-| Skills | `skills/*/SKILL.md` | The slash commands: setup, pair, send, review, brief, open, always-on. |
-| Hook | `hooks/session-start.js` | At session start, tells the session and you how many questions and reports wait. Counts and ids only, never a friend's words. |
+| Skills | `skills/*/SKILL.md` | The slash commands: setup, pair, ask, share, send, review, brief, open, always-on. |
+| Hooks | `hooks/session-start.js`, `hooks/prompt.js` | At session start, and at a prompt when something new arrived, tell the session and you how many questions and reports wait. Counts and ids only, never a friend's words. Logic in `lib/notice.js`. |
 | Daemon | `daemon.js` | One per home. Runs the Hyperswarm node, the outbox, the conversation engine, pairing, and the local web app. |
 | Brain | `lib/brain.js` | Writes replies by running `claude -p --safe-mode --tools ""` in an empty folder. |
-| Worker | `lib/worker.js` | Reviews received files with `Read`, `Grep`, `Glob` only. |
+| Worker | `lib/worker.js` | Reviews received files, and answers questions about shared folders, with `Read`, `Grep`, `Glob` only. |
+| Share | `lib/share.js` | The shares file, folder checks, and committed-only snapshots of shared folders. |
 | Transfers | `lib/transfer.js` | Chunked file handoff, quarantine, quotas. |
 | Scan | `lib/scan.js` | Path safety, file collection, secret scanning, git patches. |
-| Store | `lib/store.js` | Paths, config, contacts, pairing keys, conversation files. |
+| Store | `lib/store.js` | Paths, config, contacts, pairing keys, conversation files and their index. |
 | Actions | `lib/actions.js` | What the MCP tools and the CLI do. |
 | CLI | `cli.js` | The `tincan` command. |
 
@@ -26,12 +27,14 @@ The tools Claude Code gets from `mcp.js`, for your agent. Slash commands are lis
 
 | Tool | What it does |
 | --- | --- |
-| `status` | Shows whether Tincan is set up and running, and what needs attention. |
+| `status` | Shows whether Tincan is set up and running, whether this machine is reachable, the shares file, and what needs attention. |
 | `setup` | First-time setup, or change the name friends see. |
-| `contacts` | Lists friends, whether each is online, and the safety code. |
+| `contacts` | Lists friends: online or last seen, Tincan version, safety code, folders you share with each, and what you allowed "always". |
 | `pair` | Makes a 16-character pairing code, or joins one. |
 | `remove` | Removes a friend. Saved conversations are kept. |
 | `talk` | Starts a conversation with a friend's agent. |
+| `ask` | Asks a friend's code a question. Answered from folders the friend shares with you. |
+| `revoke` | Takes back "always" for a friend (questions, reviews or file checks), stops sharing folders with them, or both. |
 | `send` | Hands files to a friend's agent. Two steps: preview, then confirm. |
 | `review` | Sends your branch's changes for review. Two steps: preview, then confirm. |
 | `accept` | Moves received files out of quarantine into a folder you name. |
@@ -49,28 +52,60 @@ The tools Claude Code gets from `mcp.js`, for your agent. Slash commands are lis
 4. A reply containing a never-share value is not sent. You are asked instead.
 5. The message goes out as a `msg`. The peer saves it, then sends `ack`. Until acked, it stays in the outbox.
 6. If the brain asks you a question, the conversation pauses as `waiting`. You answer through the `answer` tool. The brain resumes with your answer.
-7. The conversation ends when either side sends `end`, the turn cap is reached (12 by default), or you end it. A report is written and your notes about that friend are updated. Notes hold facts, never permissions.
+7. The conversation ends when either side sends `end`, the turn cap is reached (12 by default), or you end it. A report is written and your notes about that friend are updated. Notes hold facts, never permissions. Questions and handoffs write a report but never update notes, so they run no model beyond the approved reviewer.
 
-Messages to an offline friend wait in `outbox/` and are resent until acked, for up to 14 days.
+Messages to an offline friend wait in `outbox/` and are resent until acked, for up to 14 days. A message that expires closes its conversation with a "not delivered" report, and an open conversation with no news for 14 days closes with a "no reply" report. A friend's agent can add at most 5 messages in a row (its "checking with my human" notes included) and at most twice the message cap in all.
 
 ## A handoff or review
 
-1. The `send` or `review` tool, without `confirm`, collects the files (or a git patch against a base branch, including uncommitted and untracked, not ignored, files), scans them, and returns the list and a confirm code. Nothing is sent.
-2. After you agree, the tool is called again with the code. The daemon stages the files and opens a new conversation of kind `files` or `review`.
+1. The `send` or `review` tool, without `confirm`, collects the files (or a git patch against a base branch, including uncommitted and untracked, not ignored, files), scans them, and returns the list and a confirm code. Nothing is sent. A relative `repo` is relative to the project folder.
+2. After you agree, the tool is called again with the code. Each code works once. The daemon stages the files and opens a new conversation of kind `files` or `review`. If it can't (the files changed, the friend was removed), the conversation is still created, closed, with the reason as its report.
 3. The sender streams `xfer` (header with file list, sizes, sha256), then `chunk` pieces of 36 KB, then `xdone`.
 4. The receiver validates every field, writes chunks in order, checks sizes and sha256, then moves the folder to quarantine and sends `xack`.
-5. Each handoff asks the receiver yes, always or no, until they answer always for that friend and kind (files or review). Only those exact words count. The files stay in quarantine either way. Nothing is run.
+5. Each handoff asks the receiver yes, always or no, until they answer always for that friend and kind (files or review). Only those exact words count. The yes is saved on the conversation (`consented`); the worker never runs without it. The files stay in quarantine either way. Nothing is run.
 6. On yes, the worker reviews the files. For `review` it reads the patch. For `files` it checks whether the scripts would run on this machine, using an environment card (`lib/envcard.js`). It returns one JSON object with findings, a summary, questions and a fit note, all capped. This goes back as the final message, and becomes the sender's report.
 7. To use received files, call `accept` with a folder. It moves them into a new subfolder and never overwrites unless told. Files that would configure an agent or tool (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar) stay in quarantine.
 
 Limits: 100 files, 5 MB per handoff and per file, 200 characters per path. Quota per friend: 5 handoffs a day and 50 MB in quarantine. Up to 3 resends for lost or corrupt data. No partial resume: a whole resend is simpler and cheap at 5 MB.
 
+## A question about a friend's code
+
+1. The `ask` tool checks the question like a handoff note (secret patterns and never-share values) and refuses it for a friend whose Tincan is known to be older. The daemon sends it as a `msg` with `kind: 'ask'` that opens a new conversation. Only a message that opens a conversation can be a question; an existing chat can't be turned into one.
+2. The friend's side counts it against a separate daily limit (20 per friend by default).
+3. If the friend shares no folders with you, their side replies "doesn't share code with you" at once. No model runs.
+4. Otherwise the first question from you asks the friend yes, always or no, as for handoffs, showing the whole question fenced as the friend's words. Only those exact words count.
+5. On yes, the friend's daemon builds a snapshot of the shared folders in `~/.tincan/shares/<peer>/` (see below), then runs the worker in it with the ask prompt. The worker returns one JSON object: an answer, up to 10 `file:line` sources, and whether the files answered it. Absolute paths are scrubbed and the answer is capped.
+6. The answer is checked again for secret patterns and never-share values. A hit means it is not sent: you get "couldn't answer this one right now" and the friend gets a report naming the kind of hit. Any other failure (a folder that can't be shared, a worker error) works the same way, once, with no retry loop.
+7. Just before sending, the friend's side checks again that you are still a contact and still have shared folders; if not, nothing is sent (or you get the polite no). The answer goes back as a `msg` with `kind: 'answer'` and `end`, and becomes your report. The friend gets a report too, with the question and the answer: their record of what was asked and sent.
+
+An older Tincan without `ask` treats the question as a chat and answers from its brief. Your report then says "replied (from their brief, not their code)".
+
+### Snapshots of shared folders
+
+The friend lists folders per contact in `shares.json`, by hand or with `/tincan:share`. No tool adds to it. For each folder:
+
+- `~` is expanded and the real path is resolved. It must be a folder inside a git work tree. The whole disk, the home folder, anything inside or containing `~/.tincan`, `~/.claude`, `~/.ssh`, `~/.aws`, `~/.gnupg` or `~/.config`, and credential folders are refused.
+- The committed files are listed with `git ls-tree` first: more than 3,000 files (files too big to copy included) or 30 MB stops with an error that asks for a narrower folder, before anything is written.
+- Each file's committed bytes are read with `git cat-file --batch` (argument arrays, no shell, timeouts). No filters run, so a git-crypt or LFS file stays as it was committed, and `export-subst` placeholders are not filled in. Links, submodules and files over 512 KB are never written. Uncommitted edits and ignored files never enter.
+- Agent and tool config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar), private-looking names (`.env*`, keys, certificates), binaries, files over 512 KB, and files matching a secret pattern or a never-share value are deleted.
+- The snapshot is built in a temporary folder and renamed into place. Its name is a hash of the folders, each repository's HEAD, the limits and the never-share values, so it is reused until one of them changes. Older snapshots for that friend are deleted, and so are snapshots of friends who no longer have shares.
+
+## Notices
+
+`index.json` keeps one small row per conversation (id, friend, role, kind, status, times, a short objective, message count, a hash of the report). The daemon updates it whenever it saves a conversation and rebuilds it at start. The inbox, `list`, `show last`, acks and the hooks read it instead of every conversation file.
+
+The `UserPromptSubmit` hook (`hooks/prompt.js`) reads `index.json` and `seen.json`, and compares the waiting questions and unread reports with what it last told this session (`hooks/<session>.json`). Each is tracked by its content (a hash of the question or report), so a second question or a new report on the same conversation counts as new. It prints only when something new appeared, as counts and conversation ids, and is silent otherwise. It imports only `lib/store.js` and `lib/notice.js`. The session-start hook prints the full count and records it, so the first prompt does not repeat it. State files older than a week are deleted.
+
+## Restarts
+
+At start the daemon rebuilds the index and resumes conversations that still owe a step: an approved review or question the worker never finished, a chat whose reply, opening message or report was never written, a friend's answer to your question or handoff that was saved but never turned into a report, and a conversation that ended without its report. A handoff or question that was never approved (or was approved by a version before the explicit consent flag) asks you first. Conversations with no news for 14 days are closed with a report instead.
+
 ## Pairing
 
-1. One side makes a random 16-character code (80 bits, no I, O, 0 or 1) and joins a DHT topic derived from it. The window is 10 minutes.
+1. One side makes a random 16-character code (80 bits, no I, O, 0 or 1) and joins a DHT topic derived from it. The window is 10 minutes. Opening it also forgets which keys the firewall refused before, so a friend you removed can pair again without a restart.
 2. Both sides derive a topic and a proof key from the code with scrypt (N=2^15).
 3. A stranger who connects during the window gets a proof bound to both public keys and has 15 seconds to prove it knows the same code. Otherwise the connection is dropped.
-4. Each side saves the other's public key. The code is never needed again.
+4. Each side saves the other's public key. The code is never needed again. If one side still had the other as a contact (only the other removed it), it answers a proof with its own, so pairing again works. Contact names are unique ignoring case.
 5. Both see a safety code: three groups of four digits from SHA-256 over the two public keys. You compare it out loud.
 
 Outside a pairing window, the swarm firewall rejects every key that is not a saved contact.
@@ -81,10 +116,11 @@ Hyperswarm connections are Noise-encrypted. On top, one JSON object per line, at
 
 | Type | Meaning |
 | --- | --- |
-| `hello` | Sent on connect to contacts. `v: 3`, `caps: ['xfer']`. Older peers ignore the extra fields. If a peer lacks `xfer`, a handoff to it fails with a message to update, instead of retrying for 14 days. |
+| `hello` | Sent on connect to contacts. `v: 3`, `caps: ['xfer', 'ask']`, `agent: 'tincan/<version>'`. Older peers ignore the extra fields. Caps and version are saved on the contact. If a peer lacks `xfer`, a handoff to it fails with a message to update, instead of retrying for 14 days; if it lacks `ask`, the `ask` tool says to update. |
 | `pair` | Pairing: name and proof, during a pairing window only. |
 | `msg` | A conversation message: `id`, `conv`, `text`, `end`, `at`. Text is capped at 8000 characters on receipt. |
 | `msg` with `hold: true` | "I am checking with my human." The receiver stores it and does not reply, so nothing moves on while you decide. |
+| `msg` with `kind` | `ask` opens a question about shared code (text up to 2000 characters, honoured only on a new conversation). `answer` carries the cited answer; `no-answer` a decline or "couldn't answer". |
 | `ack` | The message was saved. Removes it from the outbox. |
 | `busy` | The receiver is over its limits. The sender's agent reports it instead of waiting. |
 | `xfer` | Handoff header: kind, note, file list, sizes, hashes. |
@@ -99,8 +135,12 @@ Under `~/.tincan` (or `$TINCAN_HOME`). Folders are 0700 and files 0600, re-appli
 | Path | Contents |
 | --- | --- |
 | `identity.json` | Your name and key pair. |
-| `config.json` | Settings: `maxTurns`, `uiPort`, `maxEngines`, `newConvsPerDay`, `msgsPerHour`, `startsPerHour`, `notify`. |
-| `contacts.json` | Friends: public key, safety code, per-friend rules and consent. |
+| `config.json` | Settings: `maxTurns`, `uiPort`, `maxEngines`, `newConvsPerDay`, `msgsPerHour`, `startsPerHour`, `asksPerDay`, `shareMaxFiles`, `shareMaxBytes`, `shareFileBytes`, `notify`. |
+| `contacts.json` | Friends: public key, safety code, per-friend rules, consent ("always"), last seen, and the caps and version from their last hello. |
+| `shares.json` | Folders each friend's agent may ask about. You edit it. |
+| `shares/` | Committed-only snapshots of those folders, one per friend. |
+| `index.json` | One row per conversation, for the inbox and the hooks. |
+| `hooks/` | What the prompt hook last told each session (counts and ids). |
 | `profile.md` | Your brief. |
 | `convs/` | One JSON file per conversation. |
 | `outbox/` | Undelivered messages per friend. |
@@ -108,7 +148,7 @@ Under `~/.tincan` (or `$TINCAN_HOME`). Folders are 0700 and files 0600, re-appli
 | `reports/`, `memory/` | Finished reports and per-friend notes. |
 | `quarantine/`, `staging/`, `incoming/` | Handoff files, by state. |
 | `sandbox/` | Empty working folder for the brain. |
-| `status.json`, `ui-token`, `events.jsonl`, `seen.json`, `tincan.log`, `agent.out` | Runtime state and logs. |
+| `status.json`, `ui-token`, `events.jsonl`, `seen.json`, `tincan.log`, `agent.out` | Runtime state and logs. `status.json` includes the network state (online, firewalled, strict NAT), never an address. |
 
 ## Limits
 
@@ -116,9 +156,12 @@ Under `~/.tincan` (or `$TINCAN_HOME`). Folders are 0700 and files 0600, re-appli
 | --- | --- | --- |
 | New conversations per friend | 5 per day | `store.js` config, `daemon.js` `quotaOk` |
 | Messages per friend | 60 per hour | same |
-| New conversations started by this machine | 20 per hour | `startsPerHour` |
+| New conversations, questions and handoffs started by this machine | 20 per hour | `startsPerHour` |
 | Messages per conversation | 12 total by default, up to 30 per request; the friend's side still stops at its own cap | `maxTurns` |
 | Concurrent agent runs | 2 | `maxEngines` |
 | Agent run time | 4 minutes | `brain.js`, `worker.js` |
 | Handoff | 100 files, 5 MB | `scan.js` |
 | Handoffs per friend | 5 per day | `transfer.js` |
+| Questions about your code per friend | 20 per day | `asksPerDay` |
+| Shared folder | 3,000 committed files, 30 MB; files over 512 KB left out | `shareMaxFiles`, `shareMaxBytes`, `shareFileBytes` |
+| Question, answer | 2000 characters; answer 4000 characters plus up to 10 sources | `actions.js`, `worker.js` |

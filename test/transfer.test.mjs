@@ -380,3 +380,21 @@ test('cleanup expires stale staging and wipes leftover partial folders', () => {
   assert.equal(a.status(id).state, 'failed'); assert.equal(a.status(id).reason, 'expired')
   assert.deepEqual(fs.readdirSync(path.join(homeA, 'staging')), [])
 })
+
+test('a quarantine folder left without its record (a crash in between) is replaced or cleaned up, never stuck (Fable #20)', async () => {
+  const p = pair()
+  const abc = Buffer.from('abc')
+  // A stranded folder under the id the sender will use, with no record: as if B crashed after the move.
+  const stranded = path.join(p.homeB, 'quarantine', A.slice(0, 16), 'abcdefabcdef')
+  fs.mkdirSync(stranded, { recursive: true }); fs.writeFileSync(path.join(stranded, 'a.txt'), 'old')
+  const replies = rawB(p, header(), { t: 'chunk', xfer: 'abcdefabcdef', i: 0, off: 0, data: abc.toString('base64') }, { t: 'xdone', xfer: 'abcdefabcdef' })
+  assert.deepEqual(replies.at(-1), { t: 'xack', xfer: 'abcdefabcdef', ok: true })
+  assert.equal(fs.readFileSync(path.join(stranded, 'a.txt'), 'utf8'), 'abc')
+  assert.equal(p.received.B.length, 1)
+  // Another stranded folder: cleanup removes it, so it stops counting against the quota.
+  const other = path.join(p.homeB, 'quarantine', A.slice(0, 16), '0000000000ff')
+  fs.mkdirSync(other, { recursive: true }); fs.writeFileSync(path.join(other, 'x'), 'x')
+  p.b.cleanup()
+  assert.equal(fs.existsSync(other), false)
+  assert.equal(fs.existsSync(stranded), true, 'a recorded folder stays')
+})
