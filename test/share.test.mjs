@@ -212,3 +212,47 @@ test('removeShare drops every entry for that name, ignoring case; a rename never
   assert.deepEqual(JSON.parse(fs.readFileSync(P.shares, 'utf8')), {})
   fs.rmSync(P.shares)
 })
+
+// ---------- v0.7.1 review fixes ----------
+
+test('credential folders (.config/gcloud too), *.env files and archives are removed, by their path in the repository', async () => {
+  const zip = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('packed')])
+  const r = repo({
+    'ok.js': 'fine\n',
+    '.config/gcloud/application_default_credentials.json': '{"type":"authorized_user"}\n',
+    '.config/gh/hosts.yml': 'oauth: x\n',
+    '.gnupg/gpg.conf': 'x\n',
+    '.kube/config': 'x\n',
+    'prod.env': 'A=1\n',
+    'backup.tar.gz': 'not really gzip\n',
+    'renamed.txt': zip
+  })
+  const name = path.basename(r.dir)
+  const snap = await buildSnapshot(PEER, [r.dir], opts())
+  assert.deepEqual(files(snap), [`${name}/ok.js`])
+  // Sharing only the .config folder: "gcloud/..." is still recognised by its path in the repository.
+  const sub = await buildSnapshot(PEER, [path.join(r.dir, '.config')], opts())
+  assert.deepEqual(files(sub), [])
+})
+
+test('case-colliding paths (Foo.js and foo.js) never crash a snapshot', async () => {
+  const r = repo({ 'a.js': 'a\n' })
+  const blob = (s) => execFileSync('git', ['-C', r.dir, 'hash-object', '-w', '--stdin'], { input: s, encoding: 'utf8' }).trim()
+  // Added straight to the index: a case-insensitive disk could not hold both in the work tree.
+  for (const [p, body] of [['Foo.js', 'upper\n'], ['foo.js', 'lower\n'], ['x', 'file\n'], ['X/y.js', 'nested\n']]) {
+    r.git('update-index', '--add', '--cacheinfo', `100644,${blob(body)},${p}`)
+  }
+  r.git('commit', '-qm', 'collide')
+  const snap = await buildSnapshot(PEER, [r.dir], opts())
+  const name = path.basename(r.dir)
+  const got = files(snap).map(f => f.slice(name.length + 1).toLowerCase())
+  assert.ok(got.includes('a.js'))
+  assert.ok(got.includes('foo.js'))
+  const probe = path.join(root, 'CaseProbe'); fs.writeFileSync(probe, '')
+  if (fs.existsSync(path.join(root, 'caseprobe'))) { // a case-insensitive disk, like macOS by default
+    assert.equal(got.filter(f => f === 'foo.js').length, 1, 'one of the pair is kept')
+    assert.ok(snap.skipped >= 2, 'the other one, and the file/folder clash, are counted as skipped')
+  } else {
+    assert.equal(got.length, 5)
+  }
+})

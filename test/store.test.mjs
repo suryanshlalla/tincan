@@ -79,6 +79,50 @@ test('error messages never echo a huge name (tester T12)', () => {
   assert.throws(() => A.revoke(huge), (e) => e.message.length < 300)
 })
 
+test('clean strips every invisible format character, C0/C1 controls and ESC; keeps newlines, tabs and ordinary text', () => {
+  const bad = ['​', '‌', '‍', '⁠', '﻿', '­', '‎', '‏', '؜', '‮', '⁦', '⁩',
+    '\u{e0041}', '\u{e007f}', '\u001b', '\u0007', '\r', '\u0085', '\u009b', ' ', ' ', '\u0000']
+  for (const ch of bad) assert.equal(S.clean('a' + ch + 'b'), 'ab', JSON.stringify(ch))
+  assert.equal(S.clean('\u001b[31mred\u001b[0m'), '[31mred[0m', 'no escape sequence survives')
+  assert.equal(S.clean('line one\n\tline two'), 'line one\n\tline two')
+  assert.equal(S.clean('café 日本 العربية 😀'), 'café 日本 العربية 😀')
+  assert.equal(S.clean(null), '')
+})
+
+test('contact lookups are not fooled by names like constructor, toString and __proto__', () => {
+  S.writeJSON(S.P.contacts, { ok: { key: K1 } })
+  for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.throws(() => S.updateContact(name, { rules: 'x' }), /no contact/, name)
+    assert.throws(() => S.removeContact(name), /no contact/, name)
+    assert.throws(() => S.renameContact(name, 'zed'), /no contact/, name)
+    assert.equal(S.findContact(name), null, name)
+  }
+  assert.deepEqual(Object.keys(S.loadContacts()), ['ok'], 'nothing was written under those names')
+  // A real contact may still be called "constructor".
+  S.writeJSON(S.P.contacts, { constructor: { key: K2 } })
+  S.updateContact('constructor', { rules: 'be nice' })
+  assert.equal(S.findContact('constructor').rules, 'be nice')
+  S.renameContact('constructor', 'toString')
+  assert.equal(S.findContact('toString').key, K2)
+  assert.equal(S.removeContact('toString'), K2)
+  assert.deepEqual(S.loadContacts(), {})
+})
+
+test('lockDown also locks confirms.json (single-use confirm codes)', () => {
+  fs.writeFileSync(S.P.confirms, '{}', { mode: 0o644 })
+  S.lockDown()
+  assert.equal(fs.statSync(S.P.confirms).mode & 0o777, 0o600)
+})
+
+test('lockDown changes nothing when TINCAN_HOME is the home folder or above it', () => {
+  const user = path.join(root, 'u'); fs.mkdirSync(path.join(user, '.tincan'), { recursive: true })
+  assert.equal(S.unsafeHome(user, user), true, 'the home folder itself')
+  assert.equal(S.unsafeHome(root, user), true, 'a folder above it')
+  assert.equal(S.unsafeHome('/', user), true, 'the disk root')
+  assert.equal(S.unsafeHome(path.join(user, '.tincan'), user), false, 'the usual place')
+  assert.equal(S.unsafeHome(root, path.join(os.tmpdir(), 'elsewhere')), false)
+})
+
 test('a pairing code that never comes says why it may have been replaced (tester T12)', async () => {
   await assert.rejects(A.makePairCode(300), /another session started pairing/)
   for (const f of fs.readdirSync(S.P.requests)) fs.rmSync(path.join(S.P.requests, f))

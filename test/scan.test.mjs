@@ -534,3 +534,92 @@ test('scanFiles returns the hash of the bytes it scanned (Fable #18)', async () 
   const crypto = await import('node:crypto')
   assert.equal(ok[0].sha256, crypto.createHash('sha256').update('hello').digest('hex'))
 })
+
+// ---------- v0.7.1 review fixes ----------
+
+// Names every check must refuse: credential folders and files, *.env, and compressed archives.
+const REFUSED_NAMES = ['.git-credentials', 'x/.pgpass', 'kubeconfig', '.gnupg/pubring.kbx', 'k/.kube/config', '.docker/config.json',
+  '.azure/accessTokens.json', '.config/gcloud/application_default_credentials.json', 'app/.config/gh/hosts.yml',
+  'application_default_credentials.json', 'prod.env', 'deploy/Staging.ENV', '.env.local', 'backup.zip', 'dump.tar.gz', 'site.tgz',
+  'x.7z', 'x.rar', 'lib.jar', 'data.bz2', 'data.xz', 'id_ed25519.pub', 'server.pem']
+
+test('nameRefusal: *.env, credential folders and compressed archives are refused; plain names are not', () => {
+  for (const n of REFUSED_NAMES) assert.ok(nameRefusal(n), n)
+  assert.match(nameRefusal('a/backup.ZIP'), /compressed archive \(\*\.zip\)/)
+  assert.match(nameRefusal('prod.env'), /sensitive file name \(\*\.env\)/)
+  assert.match(nameRefusal('.config/gcloud/x'), /sensitive folder \(\.config\/gcloud\/\)/)
+  for (const n of ['src/env.js', 'environment.md', 'my.env.example.md', 'notes.tar', '.config/app.json', 'gcloud/readme.md', 'zipper.js', 'archive/readme.md']) {
+    assert.equal(nameRefusal(n), null, n)
+  }
+})
+
+test('makePatch leaves out exactly what nameRefusal refuses, tracked or untracked (one list)', async () => {
+  const d = repo()
+  git(d, 'checkout', '-q', '-b', 'feature')
+  const keep = ['src/app.js', 'notes.tar']
+  for (const n of [...REFUSED_NAMES, ...keep]) write(d, n, 'content of ' + n + '\n')
+  commitAll(d) // committed on the branch: excluded by the pathspec
+  for (const n of REFUSED_NAMES) write(d, 'new/' + n, 'untracked ' + n + '\n') // untracked: excluded by nameRefusal
+  write(d, 'new/ok.txt', 'fine\n')
+  const r = await makePatch(d)
+  assert.deepEqual([...r.files].sort(), [...keep, 'new/ok.txt'].sort())
+  for (const n of REFUSED_NAMES) assert.ok(!r.patch.includes('content of ' + n) && !r.patch.includes('untracked ' + n), n)
+})
+
+test('scanFiles refuses archives by name and compressed data by its first bytes', () => {
+  const d = tmp()
+  const zip = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('packed stuff')])
+  const gz = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 1, 2, 3])
+  const files = [
+    { abs: write(d, 'backup.zip', 'x'), rel: 'backup.zip' },
+    { abs: write(d, 'notes.txt', zip), rel: 'notes.txt' }, // a zip renamed to .txt
+    { abs: write(d, 'report.docx', zip), rel: 'report.docx' }, // office files are zip containers
+    { abs: write(d, 'data.bin', gz), rel: 'data.bin' },
+    { abs: write(d, 'prod.env', 'A=1'), rel: 'prod.env' },
+    { abs: write(d, 'plain.tar', 'ustar contents are scanned as they are'), rel: 'plain.tar' }
+  ]
+  const { ok, refused } = scanFiles(files)
+  assert.deepEqual(rels(ok), ['plain.tar'])
+  const why = Object.fromEntries(refused.map(r => [r.rel, r.reason]))
+  assert.match(why['backup.zip'], /compressed archive/)
+  assert.match(why['notes.txt'], /compressed data \(zip\)/)
+  assert.match(why['report.docx'], /compressed data \(zip\)/)
+  assert.match(why['data.bin'], /compressed data \(gzip\)/)
+  assert.match(why['prod.env'], /sensitive file name/)
+})
+
+test('makePatch stops early on too many untracked files, before running git for each', async () => {
+  const d = repo()
+  for (let i = 0; i < LIMITS.files + 50; i++) write(d, `many/f${i}.txt`, 'x\n')
+  const t = Date.now()
+  await assert.rejects(makePatch(d), new RegExp(`more than ${LIMITS.files} files changed`))
+  assert.ok(Date.now() - t < 30000)
+})
+
+test('makePatch stops as soon as the running patch is over the limit', async () => {
+  const d = repo()
+  const chunk = 'a line of text here\n'.repeat(70000) // ~1.4 MB each; the 4th file passes 5 MB
+  for (let i = 0; i < 20; i++) write(d, `big${String(i).padStart(2, '0')}.txt`, chunk)
+  await assert.rejects(makePatch(d), /patch is larger than 5 MB/)
+})
+
+test('scanText: invisible format characters and fullwidth forms do not hide a key', () => {
+  const key = 'AKIA' + 'IOSFODNN7EXAMPLE'
+  assert.equal(scanText(key.slice(0, 6) + '‎' + key.slice(6)), 'an AWS access key id', 'LRM inside')
+  assert.equal(scanText(key.slice(0, 6) + '\u{e0041}' + key.slice(6)), 'an AWS access key id', 'tag character inside')
+  assert.equal(scanText('ｇｈｐ_' + 'a'.repeat(36)), 'a GitHub token', 'fullwidth prefix')
+})
+
+test('redactValues and findValue: lookalikes are cut from text, the rest stays as written', async () => {
+  const { redactValues, findValue, hasValue } = await import('../lib/scan.js')
+  const v = ['4821', 'Moonshot-Delta']
+  assert.equal(redactValues('pin ４８２１, code moon​shot delta, café', v), 'pin [withheld], code [withheld], café')
+  assert.equal(redactValues('nothing here', v), 'nothing here')
+  assert.equal(redactValues('x', []), 'x')
+  assert.equal(findValue('MOONSHOT_DELTA', v), 'Moonshot-Delta')
+  assert.equal(findValue('a 148210 b', v), null)
+  assert.equal(hasValue('PIN 4821', '4821'), true, 'older callers may pass text that is not lowercased')
+  // Whole-text and one-character-at-a-time folding agree (Greek final sigma lowercases by context).
+  assert.equal(findValue('ΣΟΦΟΣ', ['σοφοσ']), 'σοφοσ')
+  assert.equal(redactValues('name ΣΟΦΟΣ.', ['σοφος']), 'name [withheld].')
+})
