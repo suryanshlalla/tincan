@@ -94,22 +94,50 @@ test('JSON-RPC errors', async () => {
   assert.equal(added[0].id, null)
 })
 
-test('JSON-RPC batches get one array of replies', async () => {
+test('JSON-RPC batches: one array of replies on 2025-03-26, an error from 2025-06-18 on; id null is invalid', async () => {
+  const old = client()
+  try {
+    await old.request('initialize', { protocolVersion: '2025-03-26' })
+    const before = old.stray.length
+    old.raw(JSON.stringify([
+      { jsonrpc: '2.0', id: 'b1', method: 'ping' },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 'b2', method: 'nope' }
+    ]))
+    old.raw('[]')
+    for (let i = 0; i < 100 && old.stray.length - before < 2; i++) await sleep(20)
+    const got = old.stray.slice(before)
+    assert.equal(got.length, 2)
+    const batch = got.find(Array.isArray)
+    assert.ok(batch, 'a batch is answered with one array')
+    assert.deepEqual(batch.map(r => r.id), ['b1', 'b2']) // the notification gets no reply
+    assert.deepEqual(batch[0].result, {})
+    assert.equal(batch[1].error.code, -32601)
+    assert.equal(got.find(m => !Array.isArray(m)).error.code, -32600) // an empty batch is invalid
+  } finally { old.close() }
+  // c negotiated 2025-11-25: batching was removed from the protocol in 2025-06-18.
   const before = c.stray.length
-  c.raw(JSON.stringify([
-    { jsonrpc: '2.0', id: 'b1', method: 'ping' },
-    { jsonrpc: '2.0', method: 'notifications/initialized' },
-    { jsonrpc: '2.0', id: 'b2', method: 'nope' }
-  ]))
-  c.raw('[]')
+  c.raw(JSON.stringify([{ jsonrpc: '2.0', id: 'b3', method: 'ping' }]))
+  c.raw(JSON.stringify({ jsonrpc: '2.0', id: null, method: 'ping' }))
   const got = await strays(before, 2)
   assert.equal(got.length, 2)
-  const batch = got.find(Array.isArray)
-  assert.ok(batch, 'a batch is answered with one array')
-  assert.deepEqual(batch.map(r => r.id), ['b1', 'b2']) // the notification gets no reply
-  assert.deepEqual(batch[0].result, {})
-  assert.equal(batch[1].error.code, -32601)
-  assert.equal(got.find(m => !Array.isArray(m)).error.code, -32600) // an empty batch is invalid
+  for (const m of got) { assert.ok(!Array.isArray(m)); assert.equal(m.id, null); assert.equal(m.error.code, -32600) }
+})
+
+test('arguments named like Object.prototype properties are unknown, not accepted', async () => {
+  for (const k of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'valueOf']) {
+    const r = await c.request('tools/call', { name: 'inbox', arguments: JSON.parse(`{"${k}": "x"}`) })
+    assert.equal(r.result.isError, true, k)
+    assert.match(r.result.content[0].text, /unknown argument/, k)
+  }
+  const long = await c.call('talk', { contact: 'b', objective: 'x'.repeat(3000) })
+  assert.match(long.text, /"objective" is too long \(max 2000/)
+  const { result } = await c.request('tools/list', {})
+  for (const t of result.tools) {
+    for (const [k, p] of Object.entries(t.inputSchema.properties)) if (p.type === 'string') assert.ok(p.maxLength > 0, `${t.name}.${k} has a maxLength`)
+    assert.equal(typeof t.annotations.openWorldHint, 'boolean', t.name)
+  }
+  for (const n of ['accept', 'remove', 'end', 'revoke']) assert.equal(result.tools.find(t => t.name === n).annotations.destructiveHint, true, n)
 })
 
 test('before setup: tools explain what to do, nothing is created', async () => {
@@ -198,8 +226,8 @@ test('inbox, contacts, talk and show with no friends', async () => {
   assert.equal(t.isError, true)
   assert.match(t.text, /no contact "bob"/)
   assert.equal((await c.call('show', { id: 'aaaaaaaaaaaa' })).isError, true)
-  assert.match((await c.call('show', { id: '../../etc' })).text, /must be a conversation id/)
-  assert.match((await c.call('end', { id: 'last' })).text, /must be a conversation id/)
+  assert.match((await c.call('show', { id: '../../etc' })).text, /"id" is not valid: Conversation id/)
+  assert.match((await c.call('end', { id: 'last' })).text, /"id" is not valid: Conversation id/)
   assert.equal((await c.call('answer', { id: 'aaaaaaaaaaaa', answer: 'yes' })).isError, true)
   assert.match((await c.call('remove', { contact: 'bob' })).text, /no contact bob/)
   assert.match((await c.call('send', { contact: 'bob', paths: ['x.py'] })).text, /no contact "bob"/)
@@ -242,6 +270,7 @@ test('pair makes a fresh 16-character code every time', async () => {
 
 test('list and show wait', async () => {
   assert.equal((await c.call('list')).text, 'No conversations yet.')
+  assert.equal((await c.call('list', { limit: null })).text, 'No conversations yet.')
   assert.match((await c.call('list', { limit: 0 })).text, /whole number/)
   const t0 = Date.now()
   assert.equal((await c.call('show', { id: 'aaaaaaaaaaaa', wait_seconds: 5 })).isError, true)

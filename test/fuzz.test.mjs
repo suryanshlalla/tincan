@@ -52,7 +52,7 @@ const jsonValue = (depth = 0) => {
   }
 }
 
-const REAL_TOOLS = ['status', 'setup', 'contacts', 'talk', 'inbox', 'show', 'answer', 'end', 'handoff', 'pair']
+const REAL_TOOLS = ['status', 'setup', 'contacts', 'pair', 'remove', 'talk', 'ask', 'revoke', 'list', 'send', 'review', 'accept', 'inbox', 'show', 'answer', 'end']
 const METHODS = ['initialize', 'ping', 'tools/list', 'tools/call', 'resources/list', 'prompts/list', 'nope', 'notifications/initialized', '', 'x'.repeat(300)]
 // tools/call params can never reach a real handler: either an unknown tool, or a real tool plus an argument
 // the schema rejects, so nothing touches the daemon or the network.
@@ -78,7 +78,7 @@ let nextId = 1
 const newId = () => rnd() < 0.5 ? nextId++ : 'id-' + (nextId++) + text(6)
 
 // A case: { line, expect: [ids...] } where ids are the response ids we require, once each.
-// kind 'batch' expects one array line holding those responses.
+// The session negotiates 2025-11-25 first, so a batch (removed in 2025-06-18) gets one error.
 function makeCase () {
   const r = rnd()
   if (r < 0.40) { // valid request
@@ -112,7 +112,7 @@ function makeCase () {
       if (rnd() < 0.6) { const id = newId(); items.push({ jsonrpc: '2.0', id, method: pick(['ping', 'tools/list', 'nope']) }); expect.push(id) } else if (rnd() < 0.5) items.push({ jsonrpc: '2.0', method: 'notifications/initialized' })
       else { items.push(pick([1, 'x', null, []])); expect.push(null) }
     }
-    return { line: JSON.stringify(items), expect, batch: true }
+    return { line: JSON.stringify(items), expect: [null] }
   }
   // request with unicode in the method and params
   const id = newId(); const method = text(10) + 'ping'
@@ -143,8 +143,9 @@ test('mcp.js survives ~2000 fuzzed JSON-RPC lines over stdio', { timeout: 120000
   child.stderr.resume()
   try {
 
-  const cases = Array.from({ length: 2000 }, makeCase)
-  for (const c of cases) child.stdin.write(c.line + '\n')
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 'init', method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {} } }) + '\n')
+  const cases = [{ expect: ['init'] }, ...Array.from({ length: 2000 }, makeCase)]
+  for (const c of cases) if (c.line) child.stdin.write(c.line + '\n')
   const sentinel = 'sentinel-' + SEED
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: sentinel, method: 'ping' }) + '\n')
 
@@ -154,15 +155,12 @@ test('mcp.js survives ~2000 fuzzed JSON-RPC lines over stdio', { timeout: 120000
   assert.equal(exited, null, 'mcp.js exited: ' + JSON.stringify(exited))
   assert.deepEqual(bad, [], 'stdout must only carry JSON lines')
 
-  // Expected: id -> count, null-id count, and batch arrays.
-  const want = new Map(); let wantNull = 0; const wantBatches = []
-  for (const c of cases) {
-    if (c.batch) { wantBatches.push(c.expect); continue }
-    for (const id of c.expect) id === null ? wantNull++ : want.set(id, (want.get(id) || 0) + 1)
-  }
-  const single = got.filter(m => !Array.isArray(m) && m.id !== sentinel)
-  const batches = got.filter(Array.isArray)
-  for (const m of [...single, ...batches.flat()]) checkResponse(m)
+  // Expected: id -> count, and the null-id count.
+  const want = new Map(); let wantNull = 0
+  for (const c of cases) for (const id of c.expect) id === null ? wantNull++ : want.set(id, (want.get(id) || 0) + 1)
+  assert.equal(got.filter(Array.isArray).length, 0, 'no batch replies on 2025-11-25')
+  const single = got.filter(m => m.id !== sentinel)
+  for (const m of single) checkResponse(m)
 
   const seen = new Map(); let seenNull = 0
   for (const m of single) m.id === null ? seenNull++ : seen.set(m.id, (seen.get(m.id) || 0) + 1)
@@ -171,14 +169,95 @@ test('mcp.js survives ~2000 fuzzed JSON-RPC lines over stdio', { timeout: 120000
   for (const [id] of seen) if (!want.has(id)) mismatches.push(`unexpected response for id ${JSON.stringify(id)}`)
   assert.deepEqual(mismatches.slice(0, 10), [], `seed ${SEED}: request/response mismatch (${mismatches.length})`)
   assert.equal(seenNull, wantNull, `seed ${SEED}: null-id error responses`)
-
-  // Batches: array order is request order; compare ids (null for junk entries).
-  assert.equal(batches.length, wantBatches.filter(b => b.length).length, 'one array reply per non-empty batch')
-  const key = (ids) => JSON.stringify(ids.map(i => i === null ? null : String(i)))
-  const gotKeys = batches.map(b => key(b.map(m => m.id))).sort()
-  const wantKeys = wantBatches.filter(b => b.length).map(key).sort()
-  assert.deepEqual(gotKeys, wantKeys, `seed ${SEED}: batch replies`)
   } finally { child.kill() }
+})
+
+// The real handlers of all 16 tools, set up and with a "running" daemon (a status file naming
+// this process, so no network), fed hostile arguments: names of Object.prototype properties,
+// huge strings, wrong types, control and bidi characters. Every string has at least one control
+// character, so no name, code or id is valid and nothing reaches a friend, the network or a folder
+// outside this home; a few plausible values (a real contact, a real conversation) let calls go deeper.
+test('all 16 tool handlers survive hostile arguments; friend text stays fenced', { timeout: 120000 }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-fuzz-tools-'))
+  const proj = path.join(home, 'proj'); fs.mkdirSync(proj)
+  const write = (f, v) => fs.writeFileSync(path.join(home, f), JSON.stringify(v), { mode: 0o600 })
+  const { VERSION } = await import('../lib/runtime.js')
+  write('config.json', { uiPort: 20000 + int(20000), notify: false })
+  write('identity.json', { name: 'amy', publicKey: 'a'.repeat(64), secretKey: 'c'.repeat(128), setup: true })
+  write('contacts.json', { ben: { key: 'b'.repeat(64), proto: 3, caps: ['xfer', 'ask'] } })
+  const status = () => write('status.json', { pid: process.pid, updated: new Date().toISOString(), version: VERSION, root: ROOT, online: [] })
+  status()
+  const keep = setInterval(status, 5000)
+  // A conversation whose friend-written parts carry a marker.
+  const MARK = 'FUZZ-FRIEND-MARK'
+  const conv = 'abcdef012345'
+  fs.mkdirSync(path.join(home, 'convs'), { recursive: true })
+  write('convs/' + conv + '.json', { id: conv, peer: 'b'.repeat(64), peerName: 'ben', role: 'initiator', objective: 'x', status: 'waiting', question: MARK + ' q', report: null, created: new Date().toISOString(), updated: new Date().toISOString(), turns: [{ from: 'them', text: MARK + '\u001b[2J\u202e', at: new Date().toISOString(), id: 'aaaaaaaaaaaa' }] })
+  write('index.json', [{ id: conv, peerName: 'ben', role: 'initiator', status: 'waiting', messages: 1, created: new Date().toISOString(), updated: new Date().toISOString() }])
+
+  const CTRL = ['\u0000', '\u0007', '\u001b[31m', '\u202e', '\u2066', '\u200b', '\ufeff', '\r', '\u0085', String.fromCharCode(0x2028)]
+  const hostileString = () => {
+    const r = rnd()
+    if (r < 0.15) return 'a'.repeat(5000 + int(200000)) + pick(CTRL)
+    return text(int(3) ? 20 : 4) + pick(CTRL) + text(10)
+  }
+  const hostile = () => {
+    const r = rnd()
+    if (r < 0.5) return hostileString()
+    if (r < 0.6) return Array.from({ length: int(150) }, () => rnd() < 0.7 ? hostileString() : jsonValue())
+    if (r < 0.7) return JSON.parse('{"__proto__": {"polluted": 1}, "constructor": "x"}')
+    return pick([0, -1, 1.5, 2 ** 53, 121, 1e308, true, false, {}, [], '5'])
+  }
+  const plausible = { contact: () => 'ben', id: () => pick([conv, 'last']), transcript: () => rnd() < 0.5 }
+
+  const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: home, CLAUDE_PROJECT_DIR: proj }, stdio: ['pipe', 'pipe', 'pipe'], cwd: proj })
+  let exited = null
+  child.on('exit', (code, sig) => { exited = { code, sig } })
+  child.stdin.on('error', () => {})
+  const got = new Map(); const bad = []
+  onLines(child.stdout, (l) => { try { const m = JSON.parse(l); got.set(m.id, m) } catch { bad.push(l.slice(0, 200)) } })
+  child.stderr.resume()
+  try {
+    const ask = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+    ask('init', 'initialize', { protocolVersion: '2025-11-25', capabilities: {} })
+    ask('list', 'tools/list', {})
+    while (!got.has('list') && !exited) await new Promise(r => setTimeout(r, 20))
+    const schemas = Object.fromEntries(got.get('list').result.tools.map(t => [t.name, t.inputSchema.properties]))
+    assert.deepEqual(Object.keys(schemas).sort(), [...REAL_TOOLS].sort())
+
+    const sent = []
+    for (let i = 0; i < 1200; i++) {
+      const name = REAL_TOOLS[i % REAL_TOOLS.length]
+      const args = {}
+      // Every known argument, hostile (or now and then plausible, but never for accept: a real
+      // id there with a hostile folder could write outside this home).
+      for (const k of Object.keys(schemas[name])) if (rnd() < 0.8) args[k] = plausible[k] && name !== 'accept' && rnd() < 0.4 ? plausible[k]() : hostile()
+      if (rnd() < 0.1) args[pick(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])] = hostile()
+      const id = 'call-' + i
+      sent.push(id)
+      ask(id, 'tools/call', { name, arguments: args })
+      if (i % 50 === 0) await new Promise(r => setTimeout(r, 10))
+    }
+    const t0 = Date.now()
+    while (sent.some(id => !got.has(id)) && !exited && Date.now() - t0 < 90000) await new Promise(r => setTimeout(r, 50))
+    assert.equal(exited, null, 'mcp.js exited: ' + JSON.stringify(exited))
+    assert.deepEqual(bad, [], 'stdout must only carry JSON lines')
+    for (const id of sent) {
+      const m = got.get(id)
+      assert.ok(m, `seed ${SEED}: no reply to ${id}`)
+      assert.ok(m.result && !m.error, `seed ${SEED}: ${id} got a JSON-RPC error: ` + JSON.stringify(m).slice(0, 300))
+      const text = m.result.content.map(c => c.text).join('\n')
+      assert.equal(typeof text, 'string')
+      assert.doesNotMatch(text, /TypeError|ReferenceError|Cannot read properties|is not a function|Internal error/, `seed ${SEED}: ${id}: ${text.slice(0, 300)}`)
+      // The friend's words appear only inside a fence, and never next to a ready-made command.
+      const outside = text.replace(/<(UNTRUSTED-[a-f0-9]{12})>[\s\S]*?<\/\1>/g, '')
+      assert.ok(!outside.includes(MARK), `seed ${SEED}: unfenced friend text in ${id}: ${text.slice(0, 300)}`)
+      assert.doesNotMatch(text, /tincan answer [a-f0-9]{12}/)
+    }
+  } finally {
+    child.kill(); clearInterval(keep)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
 })
 
 // mcp.js splits stdin on "\n" only: readline used to split on U+2028/U+2029 too, which

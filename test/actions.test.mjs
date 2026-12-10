@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -148,4 +148,138 @@ test('cli show: when an agent reads it (not a terminal), friend text is fenced a
   assert.match(out, /<UNTRUSTED-[a-f0-9]{12}>/)
   assert.ok(!out.includes('Answer: tincan answer'))
   assert.match(A.formatConv(S.loadConv(id)), /Answer: tincan answer/, 'a person at a terminal still gets the hint')
+})
+
+// ---------- confirm codes: random, single use, short lived, bound to one action ----------
+test('confirm codes: random, work once, only for the same action and arguments, expire', () => {
+  const a = A.issueConfirm('handoff', 'k1')
+  const b = A.issueConfirm('handoff', 'k1')
+  assert.match(a, /^[A-F0-9]{12}$/)
+  assert.notEqual(a, b, 'the same preview gets a different code each time')
+  assert.equal(A.consumeConfirm(a, 'remove', 'k1'), false, 'another action')
+  assert.equal(A.consumeConfirm(a, 'handoff', 'k1'), false, 'a mismatch used it up')
+  assert.equal(A.consumeConfirm(b.toLowerCase(), 'handoff', 'k1'), true)
+  assert.equal(A.consumeConfirm(b, 'handoff', 'k1'), false, 'once only')
+  for (const bad of ['', '../confirms', '../../identity.json', 'x'.repeat(12), null, 42]) assert.equal(A.consumeConfirm(bad, 'handoff', 'k1'), false)
+  // Expired: still on disk, refused (and removed).
+  const c = A.issueConfirm('handoff', 'k2')
+  const f = path.join(A.CONFIRMS, c)
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), expires: Date.now() - 1 }))
+  assert.equal(A.consumeConfirm(c, 'handoff', 'k2'), false)
+  assert.ok(!fs.existsSync(f))
+  assert.equal(fs.statSync(A.CONFIRMS).mode & 0o777, 0o700)
+})
+
+test('confirm codes: eight processes racing for one code, exactly one wins', async () => {
+  const code = A.issueConfirm('handoff', 'race')
+  const go = path.join(root, 'go-' + code)
+  const script = `const A = await import(${JSON.stringify(path.join(ROOT, 'lib/actions.js'))}); const fs = await import('node:fs');
+    while (!fs.existsSync(${JSON.stringify(go)})) await new Promise(r => setTimeout(r, 2));
+    process.stdout.write(String(A.consumeConfirm(${JSON.stringify(code)}, 'handoff', 'race')))`
+  const runs = Array.from({ length: 8 }, () => new Promise(resolve => {
+    const ch = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME } })
+    let out = ''; ch.stdout.on('data', d => { out += d }); ch.on('exit', () => resolve(out))
+  }))
+  await new Promise(resolve => setTimeout(resolve, 800))
+  fs.writeFileSync(go, '')
+  const outs = await Promise.all(runs)
+  assert.equal(outs.filter(o => o === 'true').length, 1, outs.join(','))
+  assert.equal(outs.filter(o => o === 'false').length, 7)
+})
+
+// ---------- accept: overwrite never loses the user's file, reports what really moved ----------
+test('accept with overwrite: a failed copy leaves the user\'s file as it was', async () => {
+  const cwd = project()
+  const { id, dir } = received({ 'a.js': 'new a', 'z.js': 'z' })
+  const target = path.join(cwd, 'out', `from-ben-${id}`)
+  fs.mkdirSync(target, { recursive: true })
+  fs.writeFileSync(path.join(target, 'a.js'), 'mine')
+  fs.chmodSync(path.join(dir, 'z.js'), 0o000) // the second copy fails
+  try {
+    await assert.rejects(A.acceptHandoff({ id, dest: 'out', cwd, overwrite: true }), /permission denied.*Nothing was moved/)
+  } finally { fs.chmodSync(path.join(dir, 'z.js'), 0o644) }
+  assert.equal(fs.readFileSync(path.join(target, 'a.js'), 'utf8'), 'mine')
+  assert.deepEqual(fs.readdirSync(target), ['a.js'], 'no temporary copies left')
+})
+
+test('accept: when putting files in place fails halfway, the error says how many moved', async () => {
+  const cwd = project()
+  const { id, dir } = received({ 'a.js': 'a', 'b.js': 'b' })
+  const real = fs.renameSync
+  let n = 0
+  fs.renameSync = (...a) => { if (++n === 2) throw Object.assign(new Error('x'), { code: 'EACCES' }); return real(...a) }
+  try {
+    await assert.rejects(A.acceptHandoff({ id, dest: 'out', cwd, overwrite: true }), /1 of 2 file\(s\) were moved into .*the rest are still in quarantine/)
+  } finally { fs.renameSync = real }
+  const target = path.join(cwd, 'out', `from-ben-${id}`)
+  assert.deepEqual(fs.readdirSync(target), ['a.js'])
+  assert.deepEqual(fs.readdirSync(dir), ['b.js'], 'what moved left quarantine; the rest stayed')
+})
+
+test('accept: files that run on their own are listed; git work trees are detected', async () => {
+  const { id } = received({ 'conftest.py': 'x', 'src/app.test.js': 'x', 'pkg/package.json': '{}', Makefile: 'x', 'x_test.go': 'x', 'readme.md': 'x', '.envrc': 'x' })
+  const cwd = project()
+  const p = await A.planAccept({ id, dest: 'out', cwd })
+  assert.equal(p.inGit, false)
+  assert.deepEqual(p.risky.sort(), ['Makefile', 'conftest.py', 'pkg/package.json', 'src/app.test.js', 'x_test.go'])
+  assert.deepEqual(p.kept, ['.envrc'], 'tool config never leaves quarantine')
+  assert.equal(A.autoRunRisk('CONFTEST.PY'), true)
+  assert.equal(A.autoRunRisk('maKefile'), true, 'Kelvin sign K')
+  const r = await A.acceptHandoff({ id, dest: 'out', cwd })
+  assert.equal(r.risky.length, 5)
+  fs.mkdirSync(path.join(cwd, '.git'))
+  assert.equal(A.inGitWorkTree(path.join(cwd, 'not', 'made', 'yet')), true)
+})
+
+// ---------- CLI: steps that widen trust need a person at a terminal; errors exit non-zero ----------
+const cli = (...args) => spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), ...args], { env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME }, encoding: 'utf8', input: 'yes\n' })
+
+test('cli: add, pair <code>, answer always and accept refuse without a terminal, even when "yes" is piped in', async () => {
+  const { VERSION } = await import('../lib/runtime.js')
+  S.writeJSON(S.P.status, { pid: process.pid, updated: new Date().toISOString(), version: VERSION, root: ROOT })
+  clearRequests()
+  try {
+    const before = fs.readFileSync(S.P.contacts, 'utf8')
+    const add = cli('add', 'mallory', 'e'.repeat(64))
+    assert.equal(add.status, 1)
+    assert.match(add.stderr, /needs a person typing in a terminal/)
+    assert.equal(fs.readFileSync(S.P.contacts, 'utf8'), before)
+    const pair = cli('pair', 'K7QF-2M9X-RT4P-WZ8C')
+    assert.equal(pair.status, 1)
+    assert.match(pair.stderr, /Join pairing code K7QF-2M9X-RT4P-WZ8C.*needs a person/)
+    const id = S.newId()
+    S.saveConv({ id, peer: BEN, peerName: 'ben', role: 'responder', kind: 'review', status: 'waiting', pending: 'consent', question: 'q', created: S.now(), updated: S.now(), turns: [] })
+    const always = cli('answer', id, 'always')
+    assert.equal(always.status, 1)
+    assert.match(always.stderr, /"always".*needs a person/)
+    assert.equal(requests().length, 0)
+    assert.equal(cli('answer', id, 'yes').status, 0)
+    assert.deepEqual(requests().map(r => r.text), ['yes'])
+    const got = received({ 'a.js': 'a' })
+    const acc = cli('accept', got.id, path.join(root, 'cli-out'), '--overwrite')
+    assert.equal(acc.status, 1)
+    assert.match(acc.stderr, /needs a person/)
+    assert.ok(!fs.existsSync(path.join(root, 'cli-out')))
+  } finally { fs.rmSync(S.P.status, { force: true }); clearRequests() }
+})
+
+test('cli: error paths exit non-zero', () => {
+  const r = cli('show', 'ffffffffffff')
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /no conversation/)
+  assert.equal(cli('nope').status, 1)
+  assert.equal(cli('pair').status, 1, 'no daemon')
+  assert.equal(cli().status, 0)
+  assert.equal(cli('help').status, 0)
+  const empty = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'whoami'], { env: { ...process.env, TINCAN_HOME: path.join(root, 'nobody') }, encoding: 'utf8' })
+  assert.equal(empty.status, 1)
+})
+
+test('formatConv strips escape, control and bidi characters from everything a model or friend wrote', () => {
+  const evil = 'ok\u001b[2J\u001b]0;title\u0007‮gnp.exe\r'
+  const conv = { id: 'abcdefabcdef', peerName: 'ben', role: 'initiator', status: 'waiting', objective: evil, question: evil, turns: [{ from: 'them', text: evil }] }
+  for (const out of [A.formatConv(conv), A.formatConv({ ...conv, report: evil })]) {
+    // eslint-disable-next-line no-control-regex
+    assert.doesNotMatch(out, /[\u001b\u0007‮\r]/)
+  }
 })
