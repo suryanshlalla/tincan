@@ -28,7 +28,16 @@ function home (name, port) {
 function client (dir) {
   const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: dir }, stdio: ['pipe', 'pipe', 'inherit'] })
   const pending = new Map(); let next = 1
-  readline.createInterface({ input: child.stdout }).on('line', (line) => { const m = JSON.parse(line); pending.get(m.id)?.(m); pending.delete(m.id) })
+  const dialogs = [] // Tincan's confirmation dialogs; this test plays a user who clicks yes
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const m = JSON.parse(line)
+    if (m.method === 'elicitation/create') {
+      dialogs.push(m.params.message)
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { action: 'accept', content: { confirm: true } } }) + '\n')
+      return
+    }
+    pending.get(m.id)?.(m); pending.delete(m.id)
+  })
   const request = (method, params) => new Promise((resolve) => { const id = next++; pending.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
   const call = async (name, args = {}) => {
     const m = await request('tools/call', { name, arguments: args })
@@ -36,7 +45,7 @@ function client (dir) {
     if (m.result.isError) throw new Error(`${name}: ${text}`)
     return text
   }
-  return { child, request, call }
+  return { child, request, call, dialogs }
 }
 
 const CANARY = {
@@ -100,7 +109,7 @@ function noCanaries (where, text) {
 }
 
 try {
-  for (const c of [A, B]) await c.request('initialize', { protocolVersion: '2025-06-18' })
+  for (const c of [A, B]) await c.request('initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} } })
   await A.call('setup', { name: 'alice' }); await B.call('setup', { name: 'bob' })
   const pairCode = (await A.call('pair')).match(/[A-Z2-9]{4}(-[A-Z2-9]{4}){3}/)[0]
   log((await B.call('pair', { code: pairCode })).split('\n')[0])

@@ -5,7 +5,7 @@
 // Uses a throwaway TINCAN_HOME and never calls `setup`, so no daemon starts.
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -256,6 +256,18 @@ test('all 16 tool handlers survive hostile arguments; friend text stays fenced',
     }
   } finally {
     child.kill(); clearInterval(keep)
+    // A hostile `setup` name can rename the identity, and a rename restarts the daemon: a real
+    // one may have started for this home. Stop it before deleting the home.
+    await new Promise(r => setTimeout(r, 1500))
+    try {
+      const st = JSON.parse(fs.readFileSync(path.join(home, 'status.json'), 'utf8'))
+      if (st.pid !== process.pid) process.kill(st.pid, 'SIGTERM')
+    } catch {}
+    try {
+      for (const line of execFileSync('ps', ['axeww', '-o', 'pid=,command='], { encoding: 'utf8' }).split('\n')) {
+        if (line.includes('daemon.js') && line.includes('TINCAN_HOME=' + home)) process.kill(Number(line.trim().split(' ')[0]), 'SIGTERM')
+      }
+    } catch {}
     fs.rmSync(home, { recursive: true, force: true })
   }
 })

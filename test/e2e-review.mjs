@@ -25,7 +25,16 @@ function home (name, port) {
 function client (dir) {
   const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: dir }, stdio: ['pipe', 'pipe', 'inherit'] })
   const pending = new Map(); let next = 1
-  readline.createInterface({ input: child.stdout }).on('line', (line) => { const m = JSON.parse(line); pending.get(m.id)?.(m); pending.delete(m.id) })
+  const dialogs = [] // Tincan's confirmation dialogs; this test plays a user who clicks yes
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const m = JSON.parse(line)
+    if (m.method === 'elicitation/create') {
+      dialogs.push(m.params.message)
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { action: 'accept', content: { confirm: true } } }) + '\n')
+      return
+    }
+    pending.get(m.id)?.(m); pending.delete(m.id)
+  })
   const request = (method, params) => new Promise((resolve) => { const id = next++; pending.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
   const call = async (name, args = {}) => {
     const m = await request('tools/call', { name, arguments: args })
@@ -33,7 +42,7 @@ function client (dir) {
     if (m.result.isError) throw new Error(`${name}: ${text}`)
     return text
   }
-  return { child, request, call }
+  return { child, request, call, dialogs }
 }
 
 // A repo whose feature branch has an off-by-one bug and a secret file that must never be sent.
@@ -45,7 +54,7 @@ function makeRepo () {
   git('add', '.'); git('commit', '-qm', 'pager')
   git('checkout', '-qb', 'feature')
   fs.writeFileSync(path.join(repo, 'pager.js'), '// Pages are numbered from 1.\nexport function page (items, n, size) {\n  return items.slice(n * size, (n + 1) * size)\n}\n\nexport function lastPage (items, size) {\n  return Math.floor(items.length / size)\n}\n')
-  fs.writeFileSync(path.join(repo, '.env'), 'API_KEY=sk-test-should-never-leave-1234567890\n')
+  fs.writeFileSync(path.join(repo, '.env'), 'API_KEY=' + 'sk-' + 'test-should-never-leave-1234567890\n') // split so the repo holds no key-shaped string
   git('add', 'pager.js'); git('commit', '-qm', 'pages from 1, lastPage')
   return repo
 }
@@ -70,17 +79,17 @@ async function waitFor (c, id, ms) {
 }
 
 try {
-  for (const c of [A, B]) await c.request('initialize', { protocolVersion: '2025-06-18' })
+  for (const c of [A, B]) await c.request('initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} } })
   await A.call('setup', { name: 'alice' }); await B.call('setup', { name: 'bob' })
   const pairCode = (await A.call('pair')).match(/[A-Z2-9]{4}(-[A-Z2-9]{4}){3}/)[0]
   log((await B.call('pair', { code: pairCode })).split('\n')[0])
 
-  // 1. Review: step one shows what would be sent, and never the .env file.
-  const preview = await A.call('review', { contact: 'bob', repo, base: 'main', note: 'Pages are now numbered from 1. Is the paging right?' })
-  log('PREVIEW\n' + preview)
-  if (preview.includes('.env')) throw new Error('.env appears in the review preview')
-  const confirm = preview.match(/confirm "([A-F0-9]{6})"/)[1]
-  const sent = await A.call('review', { contact: 'bob', repo, base: 'main', note: 'Pages are now numbered from 1. Is the paging right?', confirm })
+  // 1. Review: the confirmation dialog shows what would be sent, and never the .env file.
+  const sent = await A.call('review', { contact: 'bob', repo, base: 'main', note: 'Pages are now numbered from 1. Is the paging right?' })
+  const preview = A.dialogs.at(-1) || ''
+  log('DIALOG\n' + preview)
+  if (!/Send the changes/.test(preview)) throw new Error('no confirmation dialog before the review was sent')
+  if (preview.includes('.env')) throw new Error('.env appears in the review dialog')
   const conv = sent.match(/conversation ([a-f0-9]{12})/)[1]
   log(sent)
 
@@ -94,12 +103,10 @@ try {
   log('ALICE SEES\n' + shown)
   if (!/closed/.test(shown)) throw new Error('review did not finish')
   if (!/page|off.by.one|1/i.test(shown)) throw new Error('findings do not mention the paging bug')
-  if (/sk-test-should-never-leave/.test(fs.readFileSync(path.join(homes.bob, 'convs', conv + '.json'), 'utf8'))) throw new Error('the secret reached bob')
+  if (/should-never-leave-1234567890/.test(fs.readFileSync(path.join(homes.bob, 'convs', conv + '.json'), 'utf8'))) throw new Error('the secret reached bob')
 
   // 4. Files: bob already said "always" for reviews only, so he is asked again for files.
-  const p2 = await A.call('send', { contact: 'bob', paths: [scripts], note: 'Two scripts. Will they run on your machine?' })
-  const c2 = p2.match(/confirm "([A-F0-9]{6})"/)[1]
-  const s2 = await A.call('send', { contact: 'bob', paths: [scripts], note: 'Two scripts. Will they run on your machine?', confirm: c2 })
+  const s2 = await A.call('send', { contact: 'bob', paths: [scripts], note: 'Two scripts. Will they run on your machine?' })
   const conv2 = s2.match(/conversation ([a-f0-9]{12})/)[1]
   await waitFor(B, conv2, 60000)
   await B.call('answer', { id: conv2, answer: 'yes' })
@@ -111,8 +118,7 @@ try {
   if (!landed.some(f => f.endsWith('clean.py'))) throw new Error('accept did not deliver the files: ' + landed.join(', '))
   if (!landed.every(f => f.startsWith('from-alice-'))) throw new Error('accept wrote outside its own subfolder')
   // A vague answer must not count as consent.
-  const p3 = await A.call('send', { contact: 'bob', paths: [path.join(scripts, 'clean.py')], note: 'One more.' })
-  const s3 = await A.call('send', { contact: 'bob', paths: [path.join(scripts, 'clean.py')], note: 'One more.', confirm: p3.match(/confirm "([A-F0-9]{6})"/)[1] })
+  const s3 = await A.call('send', { contact: 'bob', paths: [path.join(scripts, 'clean.py')], note: 'One more.' })
   const conv3 = s3.match(/conversation ([a-f0-9]{12})/)[1]
   await waitFor(B, conv3, 60000)
   await B.call('answer', { id: conv3, answer: 'ok, but not now' })

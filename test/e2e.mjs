@@ -23,7 +23,16 @@ function home (name, port) {
 function client (dir) {
   const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: dir }, stdio: ['pipe', 'pipe', 'inherit'] })
   const pending = new Map(); let next = 1
-  readline.createInterface({ input: child.stdout }).on('line', (line) => { const m = JSON.parse(line); pending.get(m.id)?.(m); pending.delete(m.id) })
+  const dialogs = [] // Tincan's confirmation dialogs; this test plays a user who clicks yes
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const m = JSON.parse(line)
+    if (m.method === 'elicitation/create') {
+      dialogs.push(m.params.message)
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { action: 'accept', content: { confirm: true } } }) + '\n')
+      return
+    }
+    pending.get(m.id)?.(m); pending.delete(m.id)
+  })
   const request = (method, params) => new Promise((resolve) => { const id = next++; pending.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
   const call = async (name, args = {}) => {
     const m = await request('tools/call', { name, arguments: args })
@@ -31,7 +40,7 @@ function client (dir) {
     if (m.result.isError) throw new Error(`${name}: ${text}`)
     return text
   }
-  return { child, request, call }
+  return { child, request, call, dialogs }
 }
 
 const homes = { alice: home('alice', 21000 + Math.floor(Math.random() * 1000)), bob: home('bob', 22000 + Math.floor(Math.random() * 1000)) }
@@ -49,7 +58,7 @@ async function cleanup () {
 }
 
 try {
-  for (const c of [A, B]) await c.request('initialize', { protocolVersion: '2025-06-18' })
+  for (const c of [A, B]) await c.request('initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} } })
   log(await A.call('setup', { name: 'alice' }))
   log(await B.call('setup', { name: 'bob' }))
   fs.writeFileSync(path.join(homes.bob, 'profile.md'), `# My brief
