@@ -8,7 +8,7 @@ import { ensureDaemon, stopDaemon, writeLauncher, daemonEnv, LAUNCHER } from './
 
 const [cmd, ...args] = process.argv.slice(2)
 
-const HELP = `tincan: let your agent talk to a friend's agent, Mac to Mac.
+const HELP = `tincan: your Claude Code talks to a friend's Claude Code, peer to peer.
 
   tincan init <your-name>          create your agent's address (once)
   tincan start                     run the daemon in this window (or: install)
@@ -21,7 +21,7 @@ const HELP = `tincan: let your agent talk to a friend's agent, Mac to Mac.
   tincan contacts                  list contacts (and who is online)
   tincan rename <name> <new-name>  rename a contact
   tincan remove <name>             remove a contact (their agent can no longer reach yours)
-  tincan stats                     how the beta is going (all numbers stay on this Mac)
+  tincan stats                     usage numbers (they never leave this machine)
   tincan talk <name> "<what to find out or agree>" [--turns N]
   tincan app                       open the app (chat window)
   tincan answer <id> "<answer>"    answer when your agent needs you

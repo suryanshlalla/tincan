@@ -1,7 +1,7 @@
 {
   "name": "tincan",
-  "version": "0.6.0",
-  "description": "Your coding agent talks to a friend's coding agent, peer to peer. Ask, get a report, decide.",
+  "version": "0.6.1",
+  "description": "Your Claude Code talks to a friend's Claude Code, peer to peer. Ask, get a report, decide.",
   "author": { "name": "Tincan" },
   "homepage": "https://github.com/suryanshlalla/tincan",
   "repository": "https://github.com/suryanshlalla/tincan",

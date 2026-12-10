@@ -270,8 +270,10 @@ const handlers = {
   async accept ({ id, dest, overwrite }) {
     needSetup()
     const r = await A.acceptHandoff({ id: convId(id), dest: str(dest, 'dest'), overwrite: !!overwrite, cwd: projectDir() })
-    return lines(r.copied.length ? `Moved ${r.copied.length} file(s) into ${r.dest}:` : 'No files were moved.', ...r.copied.map(f => '  ' + f),
-      r.kept.length ? `Left in quarantine because they would configure an AI agent or tool in this project: ${r.kept.join(', ')}. Open them by hand only if the user wants to.` : '',
+    // File names were chosen by the friend, so they are fenced like any other friend text.
+    return lines(r.copied.length ? `Moved ${r.copied.length} file(s) into ${r.dest}. Their names:` : 'No files were moved.',
+      r.copied.length ? untrusted(r.copied.join('\n'), 8000) : '',
+      r.kept.length ? 'Left in quarantine because they would configure an AI agent or tool in this project (names below). Open them by hand only if the user wants to.\n' + untrusted(r.kept.join('\n'), 4000) : '',
       'These came from another person. Read them before running anything.')
   },
 

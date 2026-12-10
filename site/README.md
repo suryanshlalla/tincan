@@ -10,7 +10,9 @@ Static site: plain HTML and CSS, no build step, no JavaScript.
 
 Or from a terminal: `npx wrangler pages deploy site`.
 
-`_headers` sets the security headers (CSP allows only this site, Google Fonts and the Cloudflare analytics beacon).
+`_headers` sets the security headers (CSP allows only this site; no fonts or third-party resources).
+
+When the analytics token is pasted, add `script-src https://static.cloudflareinsights.com; connect-src https://cloudflareinsights.com` to the CSP line in `_headers`.
 
 ## Analytics
 
@@ -19,5 +21,4 @@ Enable Web Analytics in Cloudflare, copy the token, then in `index.html` replace
 ## Editing
 
 - The name "Tincan" appears in text; find and replace it in `index.html` and `privacy.html` if it changes. The install command and GitHub links use the repo `suryanshlalla/tincan`.
-- Open Graph image points at the icon in the public GitHub repo. After a custom domain exists you can point it at `icon.png` on your domain (absolute URL required).
-- The demo terminals on the page are illustrative; keep them consistent with real tool output.
+- There is no `og:image` yet. Once a domain is chosen, add one with an absolute URL such as `https://yourdomain/icon.png`.

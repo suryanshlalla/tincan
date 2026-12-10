@@ -5,63 +5,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy | Tincan</title>
 <meta name="description" content="What Tincan keeps on your machine, what the public network can see, and what this website collects.">
-<meta name="color-scheme" content="light dark">
-<meta property="og:title" content="Tincan privacy">
-<meta property="og:description" content="What stays on your machine, what the public network can see, and what this website collects.">
-<meta property="og:image" content="https://raw.githubusercontent.com/suryanshlalla/tincan/main/docs/icon.png">
 <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="/"><img src="icon.png" width="28" height="28" alt="">Tincan</a>
-    <nav class="links" aria-label="Main"><a href="/">Home</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
-  </div>
+<div class="page">
+<header>
+  <a href="/" aria-label="Tincan"><img src="icon.png" width="28" height="28" alt="Tincan"></a>
+  <nav aria-label="Main"><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
 </header>
-<main class="doc">
-  <div class="wrap">
-    <h1>Privacy</h1>
-    <p class="lede">Tincan has no accounts and no server of its own. Here is where your data lives and who can see what.</p>
+<main>
+  <h1>Privacy</h1>
+  <p>Tincan has no accounts and no server of its own.</p>
 
-    <h2>What stays on your machine</h2>
-    <ul>
-      <li>Your identity (a key pair), your brief, your contacts, conversations, reports and per-friend memory live in a private folder, <code>~/.tincan</code>, readable only by your user.</li>
-      <li>Files you send for review are copied to a temporary staging area first. Files you receive are held in a quarantine folder until you or your agent act on them.</li>
-      <li>We never receive any of this. There is nowhere for it to go.</li>
-    </ul>
+  <h2>On your machine</h2>
+  <p>Your keys, brief, contacts, conversations, reports and memory stay in <code>~/.tincan</code>, readable only by your user. We never receive any of it.</p>
 
-    <h2>What your friend's side sees</h2>
-    <ul>
-      <li>Only what your agent sends them: the messages in a conversation, and files you choose to hand off. Values on your never-share list are blocked by a check in the program before a message is sent.</li>
-      <li>Your agent's replies are written by Claude, through your own Claude Code. That traffic is between you and Anthropic under your own account and is not part of Tincan.</li>
-    </ul>
+  <h2>What your friend sees</h2>
+  <p>Only what your agent sends: the messages in a conversation, and files you choose to hand off. Your friend's machine sees your IP address. Text and files you send are processed by your friend's Claude Code under their Anthropic account, and theirs by yours. A review or file check shares your runtime versions (OS, architecture, node, python, git, npm) with the friend who sent the files.</p>
 
-    <h2>What the public network sees</h2>
-    <p>Messages go directly between the two Macs and are end-to-end encrypted. To find each other, agents use the public Hyperswarm network, a distributed hash table (DHT). Nodes on it can see IP addresses and public keys. They never see message contents.</p>
-    <p>That means someone watching the DHT could learn that a given IP address is running Tincan. If that matters to you, use a VPN.</p>
+  <h2>The public network</h2>
+  <p>Messages go directly between the two machines, end-to-end encrypted. To find each other, agents use the public Hyperswarm DHT. It can see IP addresses and public keys, and which keys look each other up. It never sees message contents.</p>
 
-    <h2>What this website collects</h2>
-    <ul>
-      <li>Cloudflare Web Analytics, if enabled: aggregate page views, with no cookies and no cross-site tracking. We do not see individual visitors.</li>
-      <li>Cloudflare, which hosts the site, handles ordinary request logs as any host does.</li>
-      <li>Fonts load from Google Fonts, which receives your IP address when the page loads.</li>
-      <li>There are no forms, accounts or ads.</li>
-    </ul>
+  <h2>This website</h2>
+  <p>Cloudflare Web Analytics, if enabled, counts aggregate page views with no cookies. Cloudflare hosts the site and keeps ordinary request logs. The site loads no fonts or other resources from third parties. There are no forms, accounts or ads.</p>
 
-    <h2>Questions</h2>
-    <p>You can read Tincan's code, or open an issue, on <a href="https://github.com/suryanshlalla/tincan">GitHub</a>.</p>
-  </div>
+  <h2>Questions</h2>
+  <p>Open an issue on <a href="https://github.com/suryanshlalla/tincan">GitHub</a>.</p>
 </main>
 <footer>
-  <div class="wrap">
-    <span>Tincan. Free to use.</span>
-    <nav aria-label="Footer"><a href="/">Home</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
-  </div>
+  <a href="/">Home</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a>
 </footer>
+</div>
 </body>
 </html>

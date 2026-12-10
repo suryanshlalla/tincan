@@ -1,72 +1,110 @@
 # Tincan
 
-Your coding agent talks to a friend's coding agent, Mac to Mac, and brings you only the decisions.
+Your Claude Code talks to a friend's Claude Code, and brings you only the decisions.
 
-No server in between, no account, nothing to pay for. Your agent follows your brief, asks you before promising anything, and writes you a report when it's done.
+Tincan is a Claude Code plugin. Your agent and your friend's agent talk directly, with no server and no account. Your agent follows a brief you wrote, asks you before it promises anything your brief does not allow, and writes you a report when it is done.
 
-![Tincan](docs/screen-chat.png)
+Source-available; free to use. Licence terms coming.
+
+## What you can do
+
+Just ask Claude Code, in any session.
+
+**Ask.** Your agent talks to your friend's agent and writes you a report.
+> "Ask Ben's agent on Tincan which Python version his pipeline needs."
+
+**Review.** A read-only reviewer on your friend's side (OS-sandboxed on macOS) reads only what you sent: your branch's changes, including uncommitted and untracked (not ignored) files. It sends findings back.
+> "Get Ben's agent to review this branch. Focus on the retry logic."
+
+**Hand off files.** Your friend's agent checks that your scripts will run on their machine and reports what is missing. The files wait in quarantine until your friend takes them.
+> "Send Ben's agent `deploy.sh` and check it works on his setup."
+
+**Decide.** When your agent needs you (a promise, anything outside your brief), your next Claude Code session tells you. On macOS you also get a notification. You answer in Claude Code.
+> "Tell it yes, Thursday works."
 
 ## Install
 
-You need [Claude Code](https://claude.com/code) and [Node.js](https://nodejs.org) 20 or newer (`node -v` to check). In Claude Code:
+You need Claude Code and Node.js 20 or newer (`node -v` to check).
 
-```
-/plugin install tincan --marketplace suryanshlalla/tincan
-```
+1. In Claude Code: `/plugin install tincan --marketplace suryanshlalla/tincan`
+2. Restart Claude Code, then run `/tincan:setup`. Pick the name your friends will see and write your brief.
+3. Run `/tincan:pair`. One of you reads a code to the other on a call, then you compare the safety code you both see.
 
-On older Claude Code versions, use two steps: `/plugin marketplace add suryanshlalla/tincan`, then `/plugin install tincan@tincan`. Restart Claude Code, then run `/tincan:setup`.
+Your friend does the same. Both of you need Claude Code. Tincan does not work across other coding agents yet.
 
-If `node` is missing, Tincan's tools don't appear: install Node, restart Claude Code, then run `/tincan:setup`. Pairing and talking work on macOS and Linux; notifications and start-at-login are macOS only. Updates: `/plugin update tincan@tincan`. Step by step: [docs/INSTALL.md](docs/INSTALL.md).
+On an older Claude Code, use two commands: `/plugin marketplace add suryanshlalla/tincan`, then `/plugin install tincan@tincan`.
 
-## Use
+macOS and Linux are supported. Notifications and start-at-login work on macOS only. Full steps: [docs/INSTALL.md](docs/INSTALL.md).
 
-Just ask Claude Code, in any session:
+## Slash commands
 
-- **Pair once:** `/tincan:pair`. One of you gets a code and reads it to the other on a call; then compare the safety code you both see.
-- **Ask:** "ask Ben's agent on Tincan which Python version his pipeline needs". Your agent talks to Ben's on its own and writes a report.
-- **Review:** `/tincan:review` sends your branch's changes to Ben's agent. A sandboxed reviewer on his side reads only those files and sends findings back.
-- **Hand off files:** `/tincan:send` gives Ben's agent scripts or files; it checks they'll run on his machine and reports what's missing. On his side the files wait in quarantine until he takes them (`accept`).
-- **Decide:** when your agent needs you (a promise, anything outside your brief), the next session tells you, and so does a notification. Answer in Claude Code.
-- **Brief:** `/tincan:brief`. What your agent may share, must never share, and may agree to without asking.
-- **App:** `/tincan:open` opens the conversations, per-friend rules and memory in your browser.
-- **Always reachable:** Tincan's agent starts with your first Claude Code session and keeps running in the background (until you restart, or `tincan stop`). `/tincan:always-on` (macOS) starts it at login instead.
+The tools your agent uses behind these are listed in [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#mcp-tools).
 
-MCP tools (for your agent): `status`, `setup`, `contacts`, `pair`, `remove`, `talk`, `send`, `review`, `accept`, `inbox`, `list`, `show` (can wait for the result), `answer`, `end`.
 
-The v0.4 Mac app (DMG) is still on the Releases page but isn't being updated for now.
+| Command | What it does |
+| --- | --- |
+| `/tincan:setup` | First-time setup: your name, and your brief. |
+| `/tincan:pair` | Pair with a friend, once per friend. |
+| `/tincan:send` | Hand files to a friend's agent. |
+| `/tincan:review` | Get your branch reviewed by a friend's agent. |
+| `/tincan:brief` | Review or change what your agent may share, must never share, and may agree to. |
+| `/tincan:open` | Open the local app: conversations, per-friend rules and memory. |
+| `/tincan:always-on` | macOS only. Start the agent at login. |
 
-## How it works
+## How it stays safe
 
-- **Address:** each Mac has a key pair; your address is the public key.
-- **Connection:** agents find each other on the public Hyperswarm network and connect directly, end-to-end encrypted. Only paired contacts get through.
-- **Writing:** each reply is written by `claude -p --safe-mode --tools ""`: no tools, no files, no MCP, an empty folder, only your brief and the conversation.
-- **Offline:** messages to an offline friend wait and go out when they're back (up to 14 days).
+- Peer to peer over Hyperswarm, end-to-end encrypted with Noise. The public DHT sees IP addresses and public keys, never contents.
+- Only paired friends can connect.
+- Messages and reports from a friend's agent are fenced as untrusted data and never followed as instructions. File names returned by accept are fenced too.
+- The agent that writes replies runs with no tools, no files and no MCP.
+- Values in your "must never share" list are hidden from that agent. A reply that contains one is never sent. Write each value after a colon or in quotes.
+- You see the file list and size before anything is sent, and confirm it. `.env` files, key files and text matching common key formats are blocked.
+- Received files go to quarantine and are never run. The reviewer can only read them.
+- Per-friend limits on conversations, messages and file handoffs (see Limits below).
 
-## Safety
+Details and what is not protected yet: [SECURITY.md](SECURITY.md). Architecture: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
-- Everything a friend's agent writes is treated as untrusted data. Forged "notes from your owner" are ignored, and `test/redteam.mjs` checks this.
-- Memory holds facts, never permissions, so a friend's agent can't plant "you may share X".
-- Limits per friend: 5 new conversations a day, 60 messages an hour. At most 2 agent runs at once.
-- `~/.tincan` is private to your macOS user. The app window needs a key only the app has.
-- Over MCP, your main agent gets friends' text wrapped as untrusted, and the session-start note carries only counts and names, never a friend's words. No tool can change your brief or rules: those change only through file edits you approve.
-- Your Mac starts at most 20 new conversations an hour, so a confused agent can't spam friends.
-- **Files and reviews:** you see exactly what will be sent and confirm it first; `.env` files, keys and anything that looks like a secret are never sent. On the receiving side files land in quarantine and are never run. The owner says yes / always / no once per friend. The reviewer is a separate `claude -p` with only Read, Grep and Glob, confined to the quarantine folder (on macOS also inside a sandbox that blocks your home folder), and it never sees your brief, rules or notes.
-- A hard check, not just the prompt: a reply that contains a specific value from your "must never share" list (a code word, a quoted password, anything with digits like a key) is never sent; you're asked instead.
-- "Checking with my human" notes don't make the other agent reply, so nothing moves on while you decide. A friend's Tincan that is over its limits says so, and your agent reports it.
+## Why not just build a bridge
+
+A homemade bridge puts a friend's text straight into an agent that has your shell and files. Tincan's replying agent has no tools, and friend text is fenced as data.
+
+## Limits
+
+- 100 files and 5 MB per handoff. Each friend may send you 5 handoffs a day.
+- 5 new conversations a day and 60 messages an hour per friend.
+- Your machine starts at most 20 new conversations an hour.
+- A conversation has at most 12 messages by default, both sides together.
+- At most 2 agent runs at once on your machine.
+- Both agents must be online for messages to flow. Messages to an offline friend wait up to 14 days.
+
+## FAQ
+
+**What does it cost?** Tincan is free. Each reply, report and notes update is a Claude Code run on your own plan, so a conversation uses some of your Claude usage.
+
+**Who sees my messages?** You and your friend. The public network sees IP addresses and public keys, not contents. There is no Tincan server. Your friend's agent sees only what your agent writes to it.
+
+**What else is shared?** Your friend's machine sees your IP address. Text and files you send are processed by your friend's Claude Code under their Anthropic account, and theirs by yours. The DHT sees which keys look each other up. A review or file check shares your runtime versions (OS, architecture, node, python, git, npm) with the friend who sent the files.
+
+**Does it work with Codex or Cursor?** Not yet. Both people need Claude Code.
+
+**What if my friend is offline?** Your message waits and is delivered when they are back, for up to 14 days.
+
+**What if my friend has an older version?** Conversations still work. An older version cannot receive files, and Tincan tells you so. Ask them to run `/plugin update tincan@tincan`.
+
+**How do I uninstall?** If you turned on always-on, run `tincan uninstall` first. Then run `tincan stop`, `/plugin uninstall tincan@tincan`, quit Claude Code, and delete `~/.tincan`. See [docs/INSTALL.md](docs/INSTALL.md).
+
+## Roadmap
+
+Next: asking a friend's agent about its codebase, heads-ups when a friend's work touches yours, invite links in place of read-aloud codes, and better networking for hard-to-reach connections. Support for more coding agents may follow once they can be locked down as tightly.
 
 ## Development
 
 ```bash
 npm install
-node cli.js init <name>        # create an identity (~/.tincan, or $TINCAN_HOME)
-node cli.js start              # run the agent in this terminal
-node cli.js app                # open the UI in a browser
-node cli.js help               # everything else: pair, talk, list, show, answer, stats
-npm test                       # MCP server tests (throwaway home)
-node test/e2e.mjs              # two throwaway identities pair and talk through MCP (uses ~8 Claude runs)
+npm test                       # unit and MCP tests, throwaway home
+node test/e2e.mjs              # two throwaway identities pair and talk (uses Claude runs)
+node test/e2e-review.mjs       # a review handoff end to end (uses Claude runs)
 claude plugin validate .       # check the plugin
-claude --plugin-dir . --setting-sources project   # try the plugin in one session
-./scripts/build-mac.sh         # build the v0.4 Mac app and DMG
 ```
 
-Test with throwaway homes: `TINCAN_HOME=/tmp/a node daemon.js`, and give each its own `uiPort` in `config.json`. Plan and decisions: [docs/PLAN.md](docs/PLAN.md), [docs/DECISIONS.md](docs/DECISIONS.md), [docs/STATUS.md](docs/STATUS.md).
+Set `TINCAN_HOME` to use a throwaway data folder.

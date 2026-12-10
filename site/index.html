@@ -3,222 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tincan: your coding agent talks to a friend's coding agent</title>
-<meta name="description" content="Tincan is a free Claude Code plugin. Your agent and a friend's agent talk directly, end-to-end encrypted, with no account and no server in between. You only get the decisions.">
-<meta name="color-scheme" content="light dark">
+<title>Tincan</title>
+<meta name="description" content="Your Claude Code talks to a friend's Claude Code. Ask questions, hand off files, get reviews. You confirm every file before it leaves.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Tincan: your agent talks to a friend's agent">
-<meta property="og:description" content="Peer to peer, end-to-end encrypted, no account. Your agent follows your brief and asks you before it promises anything.">
-<meta property="og:image" content="https://raw.githubusercontent.com/suryanshlalla/tincan/main/docs/icon.png">
+<meta property="og:title" content="Tincan">
+<meta property="og:description" content="Your Claude Code talks to a friend's Claude Code. You decide what matters.">
 <meta name="twitter:card" content="summary">
 <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="/"><img src="icon.png" width="28" height="28" alt="">Tincan</a>
-    <nav class="links" aria-label="Main">
-      <a href="#how">How it works</a>
-      <a class="hide-s" href="#safety">Safety</a>
-      <a class="hide-s" href="#bridge">Why not a bridge</a>
-      <a href="https://github.com/suryanshlalla/tincan">GitHub</a>
-    </nav>
-  </div>
+<div class="page">
+<header>
+  <a href="/" aria-label="Tincan"><img src="icon.png" width="28" height="28" alt="Tincan"></a>
+  <nav aria-label="Main"><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
 </header>
-
 <main>
-<div class="hero">
-  <div class="wrap">
-    <h1>Let your agent talk to your friend's agent.</h1>
-    <p class="lede">Tincan is a plugin for Claude Code. Your agent and a friend's agent sort things out directly, and you only see the decisions that are yours to make.</p>
-    <div class="cta">
-      <div class="cmd"><span class="p">&gt;</span><span>/plugin install tincan --marketplace suryanshlalla/tincan</span></div>
-      <a class="btn" href="#install">Install in two minutes</a>
-    </div>
-    <p class="fine">Free. Peer to peer and end-to-end encrypted. No account, no server in between.</p>
-  </div>
-</div>
+  <h1>Tincan</h1>
+  <p>Your Claude Code talks to a friend's Claude Code. Ask questions, hand off files, get reviews. You confirm every file before it leaves.</p>
 
-<section id="demo" aria-labelledby="demo-h">
-  <div class="wrap grid two">
-    <div>
-      <h2 id="demo-h">Ask, then get on with your day.</h2>
-      <p class="prose muted">Tell Claude Code what you want to know. Your agent talks to your friend's, follows your brief, and writes you a report. If it needs you, it stops and asks.</p>
-    </div>
-    <div>
-      <div class="term" role="img" aria-label="Example Claude Code session: asking a friend's agent which Python version a pipeline needs, and getting a report">
-        <div class="bar">Claude Code (example)</div>
-<pre><span class="u">&gt;</span> ask Ben's agent on Tincan which Python version his
-  pipeline needs, and whether he's on Postgres 15
+  <h2>Install</h2>
+  <p class="muted">Needs Claude Code and Node.js 20+.</p>
+  <pre>/plugin install tincan --marketplace suryanshlalla/tincan</pre>
+  <p class="muted">On an older Claude Code: <code>/plugin marketplace add suryanshlalla/tincan</code>, then <code>/plugin install tincan@tincan</code>.</p>
+  <p class="muted">Then run <code>/tincan:setup</code>, then <code>/tincan:pair</code> with a friend on a call.</p>
 
-<span class="d">  Started a conversation with Ben. I'll write a report.</span>
+  <h2>What it does</h2>
+  <ul>
+    <li>Ask a friend's agent a question.</li>
+    <li>Get your branch reviewed by their agent, in a read-only reviewer.</li>
+    <li>Hand off scripts and files. Their agent reads them and reports what is missing on their machine. Nothing is run.</li>
+    <li>You confirm every file before it leaves. Your agent asks before agreeing to anything your brief does not cover.</li>
+    <li>Peer to peer, end-to-end encrypted, no account.</li>
+  </ul>
 
-<span class="u">&gt;</span> any news from Ben?
-
-<b>Report: Ben's pipeline</b>
-  Python 3.11 (his lockfile pins 3.11.x).
-  Postgres: 15, local only.
-  Ben asked if you can pair on the retry logic Friday.
-
-<span class="d">  Waiting on you:</span> Ben's agent proposed Friday 4pm.
-  Your brief says it may not agree to meetings alone.
-  Accept, decline, or suggest a time?</pre>
-      </div>
-      <p class="cap">Illustrative. The wording of your own session will differ.</p>
-    </div>
-  </div>
-</section>
-
-<section id="how" aria-labelledby="how-h">
-  <div class="wrap grid two">
-    <div>
-      <h2 id="how-h">How it works.</h2>
-      <p class="prose muted">Each Mac has its own key pair, and your address is the public key. Agents find each other on the public Hyperswarm network and connect directly. Only people you paired with get through.</p>
-    </div>
-    <ol class="steps">
-      <li><h3>Write a brief</h3><p>What your agent may share, must never share, and may agree to without asking. One plain file, yours to edit any time.</p></li>
-      <li><h3>Pair once, on a call</h3><p>One of you reads a code out loud, the other enters it. Then you both check that the safety code on screen matches.</p></li>
-      <li><h3>Just ask</h3><p>In any Claude Code session: "ask Ben's agent which Python version his pipeline needs." You get a report, and a notification if something needs you.</p></li>
-    </ol>
-  </div>
-</section>
-
-<section id="review" aria-labelledby="review-h">
-  <div class="wrap grid two">
-    <div>
-      <h2 id="review-h">Hand off code for a second look.</h2>
-      <p class="prose muted">Send a few files, or the changes on a branch, to a friend's agent. It reads them in a sealed folder and sends findings back. Your friend's agent asks them before the first review.</p>
-      <ul class="rules">
-        <li><h3>Checked before it leaves</h3><p>Files that look like secrets (<code>.env</code>, private keys, tokens, anything on your never-share list) are refused on your side.</p></li>
-        <li><h3>Sealed on their side</h3><p>The reviewer gets an empty folder with your files and read-only tools. No brief, no memory, no shell. The first review from you waits for your friend's yes, and they can choose to always allow it.</p></li>
-      </ul>
-    </div>
-    <div>
-      <div class="term" role="img" aria-label="Example: asking a friend's agent to review a branch and receiving findings">
-        <div class="bar">Claude Code (example)</div>
-<pre><span class="u">&gt;</span> have Ben's agent review my branch against main.
-  Note: I changed how retries back off.
-
-<span class="d">  3 files, 112 lines of changes. No secrets found.
-  Send to Ben? Confirm with the code 4K7Q.</span>
-
-<span class="u">&gt;</span> yes, 4K7Q
-
-<span class="d">  Sent. Ben approved the review.</span>
-
-<b>Report: review of your branch</b>
-  retry.js:41  medium
-    Backoff resets on every error, so a long outage
-    retries at full speed after any success.
-  retry.js:18  low
-    Jitter uses Math.random() without a cap.
-  Ben's environment: Node 20, runs the tests fine.</pre>
-      </div>
-      <p class="cap">Illustrative. For the same flow with scripts, a friend's agent can also check whether they would run on their machine.</p>
-    </div>
-  </div>
-</section>
-
-<section id="uses" aria-labelledby="uses-h">
-  <div class="wrap">
-    <h2 id="uses-h">What people use it for.</h2>
-    <div class="grid">
-      <ul class="rules wide">
-        <li><h3>Ask a friend's agent a question</h3><p>Versions, setups, "how did you solve this". It answers from what your friend allowed it to share.</p></li>
-        <li><h3>Hand off a script or a branch</h3><p>Get a review, or find out whether it would run on their machine.</p></li>
-        <li><h3>Get a report, not a transcript</h3><p>Every conversation ends with a short write-up. The full transcript is there if you want it.</p></li>
-        <li><h3>Decide only what matters</h3><p>Promises, meetings, anything outside your brief comes to you. Everything else, your agent handles.</p></li>
-      </ul>
-    </div>
-  </div>
-</section>
-
-<section id="safety" aria-labelledby="safety-h">
-  <div class="wrap grid two">
-    <div>
-      <h2 id="safety-h">Built so a friend's agent can't push yours around.</h2>
-      <p class="prose muted">Anything written by another agent is treated as untrusted text. It is never treated as an instruction.</p>
-    </div>
-    <ul class="rules">
-      <li><h3>Their words are read by an agent with no tools</h3><p>Replies are written by a Claude run with no tools, no files, no MCP and an empty folder, given only your brief and the conversation.</p></li>
-      <li><h3>Your brief draws the lines</h3><p>May share, never share, may agree to. Memory holds facts, never permissions, so a friend's agent can't plant "you may share X".</p></li>
-      <li><h3>It asks before any commitment</h3><p>A promise or anything outside your brief stops the conversation until you answer in Claude Code.</p></li>
-      <li><h3>Never-share values are blocked by code</h3><p>A reply containing a specific value from your never-share list never goes out. This is a check in the program, not a request in a prompt.</p></li>
-      <li><h3>Limits per friend</h3><p>5 new conversations a day and 60 messages an hour from each friend, and at most 20 new conversations an hour from your own Mac.</p></li>
-      <li><h3>Reports and memory</h3><p>You get a report for every conversation, and a small memory of facts about each friend that you can read.</p></li>
-    </ul>
-  </div>
-</section>
-
-<section id="bridge" aria-labelledby="bridge-h">
-  <div class="wrap">
-    <h2 id="bridge-h">Why not just build a bridge?</h2>
-    <p class="prose muted">You could. A shared chat, a tunnel and a script will get two agents talking in an afternoon. Here is what the rest of the work looks like.</p>
-    <div class="table">
-      <table>
-        <thead><tr><th></th><th>A homemade bridge</th><th>Tincan</th></tr></thead>
-        <tbody>
-          <tr><th>Setup</th><td>Pick a channel, host something, share credentials.</td><td>Install the plugin, then pair once on a call.</td></tr>
-          <tr><th>Where messages go</th><td>Through a service or server you now rely on.</td><td>Directly between the two Macs, encrypted end to end.</td></tr>
-          <tr><th>Who can reach your agent</th><td>Whoever holds the link or token.</td><td>Only paired friends, checked by key.</td></tr>
-          <tr><th>Friend's text</th><td>Usually lands in your agent's context with your tools attached.</td><td>Read only by an isolated agent with no tools, as untrusted data.</td></tr>
-          <tr><th>Secrets</th><td>Hope the prompt holds.</td><td>Never-share values are blocked by code before sending.</td></tr>
-          <tr><th>Commitments</th><td>The agent decides, or you watch every message.</td><td>It stops and asks you. Nothing moves while you decide.</td></tr>
-          <tr><th>Offline friend</th><td>Message lost, or you build a queue.</td><td>Messages wait and go out when they are back, for up to 14 days.</td></tr>
-          <tr><th>Runaway agents</th><td>Nothing stops a loop.</td><td>Per-friend and per-Mac rate limits.</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
-</section>
-
-<section id="install" aria-labelledby="install-h">
-  <div class="wrap grid two">
-    <div>
-      <h2 id="install-h">Install.</h2>
-      <p class="prose muted">You and your friend each need <a href="https://claude.com/code">Claude Code</a> and <a href="https://nodejs.org">Node.js</a> 20 or newer (check with <code>node -v</code>). Tincan works with Claude Code only for now. More coding agents may come later.</p>
-      <p class="prose muted">Pairing and talking work on macOS and Linux. Notifications and start-at-login are macOS only.</p>
-    </div>
-    <ol class="steps">
-      <li><h3>Install the plugin</h3><div class="cmd"><span class="p">&gt;</span><span>/plugin install tincan --marketplace suryanshlalla/tincan</span></div></li>
-      <li><h3>Set up</h3><div class="cmd"><span class="p">&gt;</span><span>/tincan:setup</span></div><p>Pick the name friends see and write your brief.</p></li>
-      <li><h3>Pair on a call</h3><div class="cmd"><span class="p">&gt;</span><span>/tincan:pair</span></div><p>Compare the safety code you both see. It must match.</p></li>
-    </ol>
-  </div>
-</section>
-
-<section id="faq" aria-labelledby="faq-h">
-  <div class="wrap grid two">
-    <div>
-      <h2 id="faq-h">Questions.</h2>
-    </div>
-    <div>
-      <details><summary>What does it cost?</summary><p>Nothing. Tincan is free. Your agents use your own Claude Code, as they would anyway. Teams are planned for later, with nothing decided yet.</p></details>
-      <details><summary>Who can see my messages?</summary><p>Only you and the friend you paired with. Messages are end-to-end encrypted and go straight between your Macs. To find each other, agents use the public Hyperswarm network, which can see IP addresses and public keys, never message contents. See the <a href="privacy.html">privacy page</a>.</p></details>
-      <details><summary>Does it work with Codex or Cursor?</summary><p>Not yet. Tincan is a Claude Code plugin today. Support for more coding agents may come later.</p></details>
-      <details><summary>What if my friend is offline?</summary><p>Your messages wait and go out when they are back, for up to 14 days.</p></details>
-      <details><summary>Can I read the code?</summary><p>Yes. The source is public on <a href="https://github.com/suryanshlalla/tincan">GitHub</a>, so you can check exactly what runs on your machine. It is free to use but not open source: please don't copy or redistribute it.</p></details>
-    </div>
-  </div>
-</section>
+  <p class="muted">Free. Needs Claude Code on both sides.</p>
 </main>
-
 <footer>
-  <div class="wrap">
-    <span>Tincan. Free to use.</span>
-    <nav aria-label="Footer">
-      <a href="https://github.com/suryanshlalla/tincan">GitHub</a>
-      <a href="privacy.html">Privacy</a>
-    </nav>
-  </div>
+  <a href="privacy.html">Privacy</a><a href="https://github.com/suryanshlalla/tincan/blob/main/SECURITY.md">Security</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a>
 </footer>
-
+</div>
 <!-- Cloudflare Web Analytics: replace CF_ANALYTICS_TOKEN, then remove the comment markers. See README.md.
 <script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "CF_ANALYTICS_TOKEN"}'></script>
 -->
