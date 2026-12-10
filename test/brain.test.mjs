@@ -115,7 +115,9 @@ test('briefCheck reports a missing or empty never-share section and never return
   assert.match(tmpl.problems[0], /names no specific values/)
   const good = briefCheck(BRIEF)
   assert.equal(good.neverShareCount, neverShareValues(BRIEF).length)
-  assert.deepEqual(good.problems, [])
+  // The one line without a value ("Passwords, API keys, tokens", line 9) gets a hint, by number.
+  assert.equal(good.problems.length, 1)
+  assert.match(good.problems[0], /^Line\(s\) 9 of the brief name no specific value/)
   const short = briefCheck('## Never share\n- PIN: 4821\n- Initials: JK\n')
   assert.equal(short.neverShareCount, 1)
   assert.match(short.problems[0], /1 line\(s\).*too short/)
@@ -123,6 +125,42 @@ test('briefCheck reports a missing or empty never-share section and never return
     const json = JSON.stringify(r)
     for (const secret of ['4821', 'ORANGE', 'Ana"', 'JK"']) assert.ok(!json.includes(secret), secret)
   }
+})
+
+// v0.7 review #4: values the old parser missed (each one was a verified leak).
+test('never share: list items, numbers anywhere in the line, and phone numbers in parts are caught', () => {
+  const brief = `# Brief
+## My agent must never share
+- PIN: 4821 (bank card)
+- Kids: Ana, Ben
+- Phone: +91 98765 43210
+- Door code 7731
+- Salary: 1,20,000 per year
+- Pets: Rex and Bo; Fido/Max (Pune)
+- Kids: none
+- Passwords, API keys, tokens
+`
+  const v = neverShareValues(brief)
+  const leaks = ['the pin is 4821', 'Ana is fine', 'say hi to Ben', 'call 98765 43210', 'call 9876543210', 'call +91-98765-43210',
+    'the door code is 7731', 'it pays 120000', 'Rex says hi', 'Fido and Max', 'she lives in Pune']
+  for (const t of leaks) assert.ok(checkOutgoing(t, v), t)
+  // Not values: a lowercase note in brackets, filler, list words, category lines, numbers in a
+  // thousands group, and short parts.
+  for (const t of ['my bank card', 'I cannot share passwords', 'none of that', 'and the rest', 'we have 000 bugs', 'Bo is 2']) {
+    assert.equal(checkOutgoing(t, v), null, t)
+  }
+  for (const x of ['none', 'bank card', 'and', '000', 'Bo']) assert.ok(!v.includes(x), x)
+  // The whole phrase is still a value too.
+  assert.ok(v.includes('4821 (bank card)') && v.includes('Ana, Ben'))
+})
+
+test('briefCheck names the lines that hold no value (by number, never their text)', () => {
+  const brief = '# Brief\n## Never share\n- PIN: 4821\n- my sister Priya\n### Health\n- Kids: none\n- Initials: JK\n'
+  const r = briefCheck(brief)
+  assert.equal(r.problems.length, 2)
+  assert.match(r.problems[0], /1 line\(s\).*too short/)
+  assert.match(r.problems[1], /^Line\(s\) 4 of the brief name no specific value/, 'not the subheading, the filler line or the short one')
+  assert.ok(!JSON.stringify(r).includes('Priya'))
 })
 
 test('leaksSecret survives separators, invisible characters, other digits and lookalike letters', () => {

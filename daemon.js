@@ -34,6 +34,10 @@ const OUTBOX_TTL_MS = 14 * 24 * 3600 * 1000 // undelivered messages expire after
 // Tests only: TINCAN_UNPAIRED_MS shortens the stranger timeout (it can never make it longer).
 const UNPAIRED_TIMEOUT_MS = Number(process.env.TINCAN_UNPAIRED_MS) > 0 && Number(process.env.TINCAN_UNPAIRED_MS) < 15000 ? Number(process.env.TINCAN_UNPAIRED_MS) : 15 * 1000
 const ID_RE = /^[a-f0-9]{12}$/
+// Every id from the network (or a request file) must be a string: RegExp.test turns ['aaaaaaaaaaaa']
+// into 'aaaaaaaaaaaa' and passes it, and an array id would dodge the duplicate check and the
+// per-conversation queue, and get saved as a conversation id.
+const isId = (x) => typeof x === 'string' && ID_RE.test(x)
 
 lockDown()
 const id = loadIdentity()
@@ -229,7 +233,13 @@ swarm.on('connection', (conn) => {
     // A stranger during pairing: they get only a proof bound to both addresses (as "p1", without our
     // name; see onPair), and have 15 s to prove the same code.
     send(conn, { t: 'pair', p1: pairProof(pairing.mac, myKey, peer) })
-    setTimeout(() => { if (!contactByKey(peer)) conn.destroy() }, UNPAIRED_TIMEOUT_MS)
+    setTimeout(() => {
+      if (contactByKey(peer) || conn.destroyed) return
+      log(saidHello.has(conn)
+        ? `pairing: ${peer.slice(0, 8)} still has you as a contact but did not finish pairing. If their Tincan is older than 0.7.1, ask them to update it, or to remove you and pair again.`
+        : `pairing: ${peer.slice(0, 8)} did not prove the code in time`)
+      conn.destroy()
+    }, UNPAIRED_TIMEOUT_MS)
   } else {
     conn.destroy()
   }
@@ -260,7 +270,7 @@ function expireOutbox () {
     if (!old.length) continue
     writeJSON(outFile(peer), q.filter(m => !old.includes(m)))
     log(`expired ${old.length} undelivered message(s) to ${nameOf(peer)}`)
-    for (const convId of new Set(old.map(m => m.conv).filter(c => ID_RE.test(c || '')))) {
+    for (const convId of new Set(old.map(m => m.conv).filter(c => isId(c)))) {
       serial(convId, async () => {
         const conv = loadConv(convId)
         if (conv && conv.peer === peer && conv.status !== 'closed') finish(conv, `Not delivered: ${conv.peerName} was not online for 14 days, so the message expired. Nothing was agreed.`)
@@ -287,7 +297,7 @@ function acked (peer, msgId) {
 }
 // In the conversation's queue, so it can't be overwritten by a step that is still running.
 function markDelivered (peer, msg) {
-  if (!ID_RE.test(msg.conv || '')) return
+  if (!isId(msg.conv)) return
   return serial(msg.conv, async () => {
     const t = markTurnDelivered(peer, msg)
     if (t) { changed(); event('delivered', { conv: msg.conv, ms: Date.parse(t.delivered) - Date.parse(t.at) }) }
@@ -427,13 +437,13 @@ const queuedMsgs = new Map() // peer -> messages waiting in conversation queues
 async function handle (peer, conn, msg) {
   if (msg.t === 'pair') return onPair(peer, conn, msg)
   const contact = contactByKey(peer)
-  if (!contact) return
+  if (!contact) return msg.t === 'hello' ? onStrangerHello(peer, conn) : undefined
   if (msg.t === 'hello') return onHello(peer, contact, msg)
   if (msg.t === 'xfer' || msg.t === 'chunk' || msg.t === 'xdone') return transfers.handle(peer, msg)
   if (msg.t === 'xack') { await transfers.handle(peer, msg); return onXack(peer, msg.xfer) }
-  if (msg.t === 'ack') return typeof msg.id === 'string' && ID_RE.test(msg.id) ? acked(peer, msg.id) : undefined
-  if (msg.t === 'busy') return ID_RE.test(msg.conv || '') ? onBusy(peer, msg.conv) : undefined
-  if (msg.t !== 'msg' || typeof msg.text !== 'string' || !ID_RE.test(msg.conv || '') || !ID_RE.test(msg.id || '')) return
+  if (msg.t === 'ack') return isId(msg.id) ? acked(peer, msg.id) : undefined
+  if (msg.t === 'busy') return isId(msg.conv) ? onBusy(peer, msg.conv) : undefined
+  if (msg.t !== 'msg' || typeof msg.text !== 'string' || !isId(msg.conv) || !isId(msg.id)) return
   // At most 20 of a friend's messages wait in conversation queues (e.g. behind a slow reply).
   // More are dropped unsaved and unacked; their outbox sends them again later.
   const waiting = queuedMsgs.get(peer) || 0
@@ -542,21 +552,37 @@ function startHandoff (req) {
   // The note goes to the friend as it is (the handoff tool checks it too).
   const noteProblem = outgoingProblem(note)
   if (noteProblem) throw new Error(`the note contains ${noteProblem}`)
-  const convId = ID_RE.test(req.convId || '') ? req.convId : newId()
-  const xfer = transfers.stage({ peer: c.key, conv: convId, kind, note, files: req.files, patch: req.patch })
-  const st = transfers.status(xfer)
-  // The user approved these exact bytes; a file that changed since then is not sent.
-  if (Array.isArray(req.files)) {
-    const want = new Map(req.files.map(f => [f.rel, f.sha256]))
-    const changed = st.files.filter(f => want.get(f.path) !== f.sha256).map(f => f.path)
-    if (changed.length) { transfers.cancel(xfer, 'files changed after approval'); throw new Error('files changed after you approved them: ' + changed.join(', ')) }
-  }
+  // File names travel to the friend too (the send tool checks them as well). Never names the value.
+  const names = Array.isArray(req.files) ? req.files.map(f => String(f?.rel ?? '')) : [String(req.patch?.name ?? '')]
+  const nameProblem = names.map(n => outgoingProblem(n)).find(Boolean)
+  if (nameProblem) throw new Error(`a file name contains ${nameProblem}`)
+  const convId = isId(req.convId) ? req.convId : newId()
+  // Saved before anything is staged (status 'staging'): if Tincan stops in between, the request
+  // runs again at the next start, finds this conversation and is skipped instead of staging the
+  // files twice (the friend would refuse the second copy). recoverHandoffs closes it.
   const conv = {
     id: convId, peer: c.key, peerName: c.name, role: 'initiator', kind, objective: note || (kind === 'review' ? 'Review these changes' : 'Check these files'),
-    status: 'open', created: now(), updated: now(), maxTurns: loadConfig().maxTurns, attachments: [{ xfer, dir: 'out', files: st.files.map(f => f.path), total: st.total }],
-    turns: [{ from: 'human', text: note || '(no note)', at: now(), id: newId() },
-      { from: 'me', text: `Handed over ${st.files.length} file(s), ${kb(st.total)}, for ${KIND_LABEL[kind]}.`, at: now(), id: newId() }]
+    status: 'staging', created: now(), updated: now(), maxTurns: loadConfig().maxTurns, attachments: [],
+    turns: [{ from: 'human', text: note || '(no note)', at: now(), id: newId() }]
   }
+  save(conv)
+  let xfer, st
+  try {
+    xfer = transfers.stage({ peer: c.key, conv: convId, kind, note, files: req.files, patch: req.patch })
+    st = transfers.status(xfer)
+    // The user approved these exact bytes; a file that changed since then is not sent.
+    if (Array.isArray(req.files)) {
+      const want = new Map(req.files.map(f => [f.rel, f.sha256]))
+      const changed = st.files.filter(f => want.get(f.path) !== f.sha256).map(f => f.path)
+      if (changed.length) { transfers.cancel(xfer, 'files changed after approval'); throw new Error('files changed after you approved them: ' + changed.join(', ')) }
+    }
+  } catch (e) {
+    finish(conv, `Not started: ${String(e.message).slice(0, 300)}. Nothing was sent.`)
+    throw e
+  }
+  conv.status = 'open'
+  conv.attachments = [{ xfer, dir: 'out', files: st.files.map(f => f.path), total: st.total }]
+  conv.turns.push({ from: 'me', text: `Handed over ${st.files.length} file(s), ${kb(st.total)}, for ${KIND_LABEL[kind]}.`, at: now(), id: newId() })
   save(conv)
   event('handoff_out', { conv: conv.id, peer: c.key.slice(0, 8), kind, files: st.files.length, bytes: st.total })
   log(`handing ${st.files.length} file(s) to ${c.name} for ${kind} [${conv.id}]`)
@@ -567,7 +593,7 @@ function startHandoff (req) {
 
 // The friend's side confirmed (or refused) the files.
 function onXack (peer, xferId) {
-  const st = typeof xferId === 'string' && ID_RE.test(xferId) ? transfers.status(xferId) : null
+  const st = isId(xferId) ? transfers.status(xferId) : null
   if (!st || st.peer !== peer || !st.conv) return
   return serial(st.conv, async () => {
     const conv = loadConv(st.conv)
@@ -584,7 +610,7 @@ function onXack (peer, xferId) {
 // Returns false to refuse the files (the transfer then tells the sender), otherwise a promise.
 function onHandoff ({ peer, conv: convId, xfer, kind, note, dir, files }) {
   const contact = contactByKey(peer)
-  if (!contact || !ID_RE.test(convId || '')) return false
+  if (!contact || !isId(convId)) return false
   // A handoff always starts its own conversation: never attach files to an existing chat or handoff.
   if (loadConv(convId)) { log(`refused a handoff for an existing conversation [${convId}]`); return false }
   return serial(convId, async () => {
@@ -687,6 +713,20 @@ async function reviewHandoff (conv) {
   finish(loadConv(conv.id) || conv, `You reviewed ${conv.peerName}'s ${conv.kind === 'review' ? 'changes' : 'files'} and sent back:\n\n${text}`)
 }
 
+// After a restart: a handoff that stopped while its files were being staged (startHandoff). Its
+// files were never checked against the approved hashes, so whatever was staged is cancelled, not
+// sent. Runs before the network starts, so nothing staged can have gone out.
+function recoverStaging () {
+  for (const row of listIndex()) {
+    if (row.status !== 'staging') continue
+    const conv = loadConv(row.id)
+    if (!conv || conv.status !== 'staging') continue
+    for (const rec of transfers.list()) if (rec.dir === 'out' && rec.conv === conv.id) transfers.cancel(rec.id, 'Tincan stopped while preparing it')
+    log(`closing a handoff that stopped while its files were being prepared [${conv.id}]`)
+    finish(conv, `Not sent: Tincan stopped while preparing these files for ${conv.peerName}. Nothing was sent; send them again.`)
+  }
+}
+
 // After a restart: files that arrived but were never filed into a conversation (crash in between),
 // and reviews that were approved but never finished, pick up where they stopped.
 function recoverHandoffs () {
@@ -732,7 +772,7 @@ function startAsk (req) {
   if (!question) throw new Error('empty question')
   const problem = outgoingProblem(question) // the ask tool checks it too
   if (problem) throw new Error(`the question contains ${problem}`)
-  const convId = ID_RE.test(req.convId || '') && !loadConv(req.convId) ? req.convId : newId()
+  const convId = isId(req.convId) && !loadConv(req.convId) ? req.convId : newId()
   const conv = { id: convId, peer: c.key, peerName: c.name, role: 'initiator', kind: 'ask', objective: question, status: 'open', turns: [{ from: 'human', text: question, at: now(), id: newId() }], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
   event('start', { conv: conv.id, peer: c.key.slice(0, 8), kind: 'ask' })
   log(`asking ${c.name}'s code [${conv.id}]: ${question.slice(0, 100)}`)
@@ -871,6 +911,19 @@ function forget (key) {
 // message after their proof checks out, so they still save us under our name.
 const namedTo = new WeakSet() // connections that have proven the code and been told our name
 
+// One more case: we removed a friend who still has us. Their side treats us as a contact and only
+// says hello, and 0.7.0 ignores "p1" (it waits for a message with "proof"), so both would wait until
+// the timeout. A hello from a stranger during a pairing window means exactly that, so they get the
+// same proof in the old form: { t:'pair', proof } with no name. It tells them nothing "p1" did not.
+// They answer with their own proof (0.7.0 also sends its name), and only then (onPair) do we send
+// ours. Without a pairing window a stranger never gets this far (the firewall).
+const saidHello = new WeakSet() // stranger connections that said hello (for the timeout's log)
+function onStrangerHello (peer, conn) {
+  if (!pairingActive() || saidHello.has(conn)) return
+  saidHello.add(conn)
+  send(conn, { t: 'pair', proof: pairProof(pairing.mac, myKey, peer) })
+}
+
 function onPair (peer, conn, msg) {
   if (!pairingActive()) return
   const proof = typeof msg.proof === 'string' ? msg.proof : typeof msg.p1 === 'string' ? msg.p1 : null
@@ -881,7 +934,7 @@ function onPair (peer, conn, msg) {
   if (typeof msg.proof !== 'string') return // their name comes in their next message
   const contacts = loadContacts()
   const existing = contactByKey(peer)
-  let name = existing?.name || String(msg.name || 'friend').replace(/[^\w.-]/g, '').slice(0, 30) || 'friend'
+  let name = existing?.name || (typeof msg.name === 'string' ? msg.name : '').replace(/[^\w.-]/g, '').slice(0, 30) || 'friend'
   if (name.startsWith('__')) name = 'friend' // never a key like __proto__
   // Never overwrite someone you already have, and never a second "Bob" next to "bob".
   if (!existing && nameTaken(contacts, name)) { const base = name.slice(0, 24) + '-' + peer.slice(0, 4); name = base; for (let i = 2; nameTaken(contacts, name); i++) name = base + i }
@@ -924,7 +977,7 @@ function startTalk (peerName, objective, maxTurns, convId) {
   const c = findContact(peerName)
   if (!c) throw new Error('no contact ' + peerName)
   if (!String(objective || '').trim()) throw new Error('tell your agent what to ask')
-  const conv = { id: convId || newId(), peer: c.key, peerName: c.name, role: 'initiator', objective: String(objective).trim(), status: 'open', turns: [{ from: 'human', text: String(objective).trim(), at: now(), id: newId() }], created: now(), updated: now(), maxTurns: maxTurns || loadConfig().maxTurns }
+  const conv = { id: isId(convId) ? convId : newId(), peer: c.key, peerName: c.name, role: 'initiator', objective: String(objective).trim(), status: 'open', turns: [{ from: 'human', text: String(objective).trim(), at: now(), id: newId() }], created: now(), updated: now(), maxTurns: maxTurns || loadConfig().maxTurns }
   save(conv)
   event('start', { conv: conv.id, peer: c.key.slice(0, 8) })
   log(`starting conversation with ${c.name} [${conv.id}]: ${conv.objective.slice(0, 100)}`)
@@ -979,7 +1032,7 @@ async function processRequests () {
 
 function runRequest (req) {
   // Its conversation exists already: it ran before a crash, but the file was never deleted.
-  if (['talk', 'handoff', 'ask'].includes(req.type) && ID_RE.test(req.convId || '') && loadConv(req.convId)) return log(`skipped a request that already ran [${req.convId}]`)
+  if (['talk', 'handoff', 'ask'].includes(req.type) && isId(req.convId) && loadConv(req.convId)) return log(`skipped a request that already ran [${req.convId}]`)
   try {
     if (req.type === 'pair') { const code = startPairing(req.code, typeof req.reqId === 'string' ? req.reqId : null); writeJSON(P.status + '.pair', { code, until: pairing.until, reqId: pairing.reqId }) }
     else if (req.type === 'remove') { forget(removeContact(req.name)); removeShare(req.name); changed() }
@@ -999,7 +1052,7 @@ function runRequest (req) {
 // The tool already told the user "started as <id>": leave a closed conversation with the reason,
 // so show and inbox explain it instead of waiting for a conversation that never existed.
 function startFailed (req, e) {
-  if (!['talk', 'handoff', 'ask'].includes(req.type) || !ID_RE.test(req.convId || '') || loadConv(req.convId)) return
+  if (!['talk', 'handoff', 'ask'].includes(req.type) || !isId(req.convId) || loadConv(req.convId)) return
   const c = findContact(req.peer)
   const what = req.type === 'ask' ? String(req.question || '') : String(req.objective || req.note || '')
   try {
@@ -1122,13 +1175,14 @@ async function handleHttp (req, res) {
 }
 
 // ---------------- start ----------------
+rebuildIndex() // the index follows the conversation files, even after a crash between the two writes
+recoverStaging() // before the network: a half-staged handoff must not go out
 await swarm.listen()
 for (const c of Object.values(loadContacts())) swarm.joinPeer(b4a.from(c.key, 'hex'))
 ready = true
 log(`tincan ${VERSION} up as ${id.name} (${myKey.slice(0, 16)}...), home ${HOME}, app http://127.0.0.1:${cfg.uiPort}`)
 
 writeStatus()
-rebuildIndex() // the index follows the conversation files, even after a crash between the two writes
 recoverHandoffs()
 expireOutbox()
 closeIdle()

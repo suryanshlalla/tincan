@@ -185,25 +185,26 @@ test('formatAnswer lists the cited places and stays under the reply cap', () => 
   assert.ok(formatAnswer({ answer: 'z'.repeat(9000), sources: [] }).length <= CAPS.reply)
 })
 
-test('engine command uses the safe flags only', () => {
+test('engine command uses the safe flags only', async () => {
   const dir = quarantine()
-  const cmd = workerCommand(dir)
-  const i = cmd.indexOf('claude')
-  assert.ok(i >= 0)
+  // On macOS the probe runs this command with --version; /usr/bin/true stands in for claude.
+  const cmd = await workerCommand(dir, { claude: '/usr/bin/true' })
+  const i = cmd.length - WORKER_ARGS.length - 1
+  assert.equal(cmd[i], process.platform === 'darwin' ? '/usr/bin/true' : 'claude')
   assert.deepEqual(cmd.slice(i + 1), WORKER_ARGS)
   assert.ok(WORKER_ARGS.includes('--safe-mode'))
   assert.ok(WORKER_ARGS.includes('--restricted'))
   assert.equal(WORKER_ARGS[WORKER_ARGS.indexOf('--tools') + 1], 'Read,Grep,Glob')
   assert.equal(WORKER_ARGS[WORKER_ARGS.indexOf('--setting-sources') + 1], 'project')
   assert.equal(WORKER_ARGS[WORKER_ARGS.indexOf('--permission-mode') + 1], 'dontAsk')
-  assert.deepEqual(workerCommand(dir, { sandbox: false }), ['claude', ...WORKER_ARGS])
+  assert.deepEqual(await workerCommand(dir, { sandbox: false }), ['claude', ...WORKER_ARGS])
   if (process.platform === 'darwin') {
     // On macOS the sandbox is required: it is either there or the call throws (never plain claude).
     assert.equal(cmd[0], '/usr/bin/sandbox-exec')
     assert.ok(cmd.includes(`Q=${fs.realpathSync(dir)}`))
   } else {
     assert.equal(i, 0)
-    const s = sandboxState()
+    const s = await sandboxState()
     assert.equal(s.ok, true)
     assert.equal(s.sandboxed, false)
   }
@@ -224,7 +225,7 @@ test('env card: only version strings, nothing personal', async () => {
 // settings are closed; the run gets its own temp folder. Checked with plain commands (no model run).
 test('sandbox: closes temp folders, the home listing and Claude settings; opens only the run\'s own temp folder', { skip: process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec') }, async () => {
   const p = sandboxProfile({ tmp: true })
-  assert.match(p, /\(deny file-read\* file-write\* \(subpath "\/Users"\) \(subpath "\/Volumes"\) \(subpath "\/private\/tmp"\) \(subpath "\/private\/var\/folders"\)\)/)
+  assert.match(p, /\(deny file-read\* file-write\* \(subpath "\/Users"\) \(subpath "\/Volumes"\) \(subpath "\/private\/tmp"\) \(subpath "\/private\/var\/folders"\) \(subpath "\/private\/var\/tmp"\)\)/)
   assert.match(p, /\(allow file-read-metadata \(literal "\/Users"\) \(literal \(param "HOME"\)\)\)/)
   // v0.7 review: the whole Claude config (~/.claude, ~/.claude.json*) is closed, by the last rule.
   assert.equal(p.trim().split('\n').at(-1), '(deny file-read* file-write* (prefix (string-append (param "HOME") "/.claude")))')
@@ -234,10 +235,10 @@ test('sandbox: closes temp folders, the home listing and Claude settings; opens 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-worker-'))
   const other = fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-other-'))
   fs.writeFileSync(path.join(other, 's.txt'), 'secret')
-  const cmd = workerCommand(dir, { tmp })
+  const cmd = await workerCommand(dir, { tmp, claude: '/usr/bin/true' })
   assert.equal(cmd[0], '/usr/bin/sandbox-exec')
   assert.ok(cmd.includes(`T=${fs.realpathSync(tmp)}`))
-  const wrap = cmd.slice(0, cmd.indexOf('claude'))
+  const wrap = cmd.slice(0, cmd.length - WORKER_ARGS.length - 1)
   const { spawnSync } = await import('node:child_process')
   const ok = (...args) => spawnSync(wrap[0], [...wrap.slice(1), ...args], { stdio: 'ignore', timeout: 20000 }).status === 0
   try {
@@ -247,6 +248,11 @@ test('sandbox: closes temp folders, the home listing and Claude settings; opens 
     assert.equal(ok('/usr/bin/touch', path.join(dir, 'new')), false, 'the folder under review is read-only')
     assert.equal(ok('/bin/ls', os.homedir()), false, 'the home folder cannot be listed')
     assert.equal(ok('/usr/bin/stat', os.homedir()), true, 'but it can be looked up')
+    // v0.7 review: /var/tmp is closed too, and Homebrew's config and data folders (not its certificates).
+    assert.equal(ok('/bin/ls', '/private/var/tmp'), false, '/var/tmp is closed')
+    assert.equal(ok('/usr/bin/touch', '/private/var/tmp/tincan-sandbox-probe'), false, '/var/tmp is not written')
+    for (const d of ['/opt/homebrew/etc', '/opt/homebrew/var', '/usr/local/etc', '/usr/local/var']) if (fs.existsSync(d)) assert.equal(ok('/bin/ls', d), false, d + ' is closed')
+    if (fs.existsSync('/opt/homebrew/etc/ca-certificates')) assert.equal(ok('/bin/ls', '/opt/homebrew/etc/ca-certificates'), true, 'certificates stay readable')
     // The real Claude config, if there is one (only read attempts, nothing is changed).
     for (const f of [path.join('.claude', 'settings.json'), path.join('.claude', 'history.jsonl'), '.claude.json']) {
       const abs = path.join(os.homedir(), f)

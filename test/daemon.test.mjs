@@ -568,3 +568,110 @@ test('outgoing check: a reply with a key or a never-share value is held back, an
   assert.ok(!fs.readFileSync(path.join(d.home, 'tincan.log'), 'utf8').includes(awsKey), 'the key is not logged')
   await d.stop()
 })
+
+// v0.7 review #6: RegExp.test turns ['aaaaaaaaaaaa'] into a string and passes it. Ids in arrays
+// (or any other non-string) are ignored on every message type.
+test('ids that are not strings are ignored: no conversation, no ack, no busy handling', async () => {
+  const kp = hcrypto.keyPair()
+  const peer = b4a.toString(kp.publicKey, 'hex')
+  const open = { id: 'abcabcabc001', peer, peerName: 'ben', role: 'initiator', objective: 'x', status: 'open', created: iso(), updated: iso(), maxTurns: 12, turns: [{ from: 'human', text: 'x', at: iso(), id: 'abcabcabc002' }, { from: 'me', text: 'hi', at: iso(), id: 'abcabcabc003' }] }
+  const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [open] }))
+  const f = await friend(d.key, kp)
+  await f.waitFor(m => m.t === 'hello', 20000, 'hello')
+  const arr = ['aaaaaaaaaaaa']
+  f.send({ t: 'msg', id: newId(), conv: arr, text: 'array conv', end: false, at: iso() })
+  f.send({ t: 'msg', id: arr, conv: 'aaaaaaaaaaab', text: 'array id', end: false, at: iso() })
+  f.send({ t: 'msg', id: { toString: () => 'aaaaaaaaaaac' }, conv: 'aaaaaaaaaaac', text: 'object id', end: false, at: iso() })
+  f.send({ t: 'busy', conv: [open.id] })
+  f.send({ t: 'ack', id: [open.turns[1].id] })
+  f.send({ t: 'xack', xfer: ['aaaaaaaaaaad'] })
+  f.send({ t: 'pair', name: ['x'], proof: ['y'] })
+  // A good message after them: once it is acked, the bad ones before it were handled (and dropped).
+  const good = msg('aaaaaaaaaaae', 'a real message')
+  f.send(good)
+  await f.waitFor(m => m.t === 'ack' && m.id === good.id, 10000, 'the good message acked')
+  await sleep(300)
+  for (const c of ['aaaaaaaaaaaa', 'aaaaaaaaaaab', 'aaaaaaaaaaac']) assert.equal(d.conv(c), null, c)
+  assert.equal(f.got.filter(m => m.t === 'ack').length, 1, 'only the good message was acked')
+  assert.ok(!fs.readdirSync(path.join(d.home, 'convs')).some(n => n.includes(',') || n.includes('[')))
+  assert.equal(d.conv(open.id).status, 'open', 'busy with an array id closed nothing')
+  assert.ok(d.alive())
+  await d.stop()
+})
+
+// v0.7 review #7: we removed a friend who still has us, and their Tincan is 0.7.0. They only say
+// hello and ignore our nameless "p1", so they get the proof in the old form (still no name), and
+// pairing completes.
+test('pairing: a friend on 0.7.0 who still has us as a contact can pair again', async () => {
+  const d = await startDaemon(makeHome(), { TINCAN_UNPAIRED_MS: '8000' })
+  const code = 'K7QF2M9XRT4PWZ8C'
+  const { mac } = pairKeys(code)
+  const proof = (from, to) => crypto.createHmac('sha256', mac).update(`pair|${from}|${to}`).digest('hex')
+  await d.pair(code)
+  const kp = hcrypto.keyPair()
+  const bob = b4a.toString(kp.publicKey, 'hex')
+  const f = await friend(d.key, kp)
+  // 0.7.0 with us as a contact: says hello and nothing else until a message with "proof" arrives.
+  f.send({ t: 'hello', v: 3, caps: ['xfer', 'ask'], agent: 'tincan/0.7.0' })
+  const ours = await f.waitFor(m => m.t === 'pair' && typeof m.proof === 'string', 5000, 'our proof in the old form')
+  assert.equal(ours.name, undefined, 'still no name before they prove the code')
+  assert.equal(ours.proof, proof(d.key, bob))
+  // 0.7.0's onPair: the proof checks out, we are an existing contact, so it sends its name and proof.
+  f.send({ t: 'pair', name: 'bob', proof: proof(bob, d.key) })
+  await until(() => d.contacts().bob?.key === bob, 5000, 'bob saved')
+  const named = await f.waitFor(m => m.t === 'pair' && m.name, 5000, 'our name, after their proof')
+  assert.equal(named.name, 'dee')
+  await f.close()
+
+  // A stranger who says hello but never proves the code: dropped at the timeout, with a log line
+  // that says what to do. Without a pairing window a hello gets nothing.
+  await d.pair(code)
+  const s = await friend(d.key)
+  s.send({ t: 'hello', v: 3, caps: [], agent: 'tincan/0.7.0' })
+  await until(() => s.closedAt(), 15000, 'dropped at the timeout')
+  assert.ok(!JSON.stringify(s.got).includes('dee'))
+  assert.match(fs.readFileSync(path.join(d.home, 'tincan.log'), 'utf8'), /still has you as a contact but did not finish pairing\. If their Tincan is older than 0\.7\.1, ask them to update it, or to remove you and pair again/)
+  await d.stop()
+})
+
+// v0.7 review #10: the conversation is saved before the files are staged, so a request replayed
+// after a crash is skipped, and a handoff left half-staged is closed without sending anything.
+test('handoff: a crash while staging never stages twice; the half-staged handoff is cancelled', async () => {
+  const peer = hex(hcrypto.keyPair()).publicKey
+  const convId = 'bbbbbbbbbb01'
+  const staging = { id: convId, peer, peerName: 'ben', role: 'initiator', kind: 'files', objective: 'look', status: 'staging', attachments: [], created: iso(), updated: iso(), maxTurns: 12, turns: [{ from: 'human', text: 'look', at: iso(), id: 'bbbbbbbbbb02' }] }
+  const h = makeHome({ contacts: { ben: peer }, convs: [staging] })
+  // What the crash left: the request file and a staged transfer for that conversation.
+  const xfer = 'bbbbbbbbbb03'
+  fs.mkdirSync(path.join(h.home, 'xfers'), { recursive: true })
+  fs.mkdirSync(path.join(h.home, 'staging', xfer), { recursive: true })
+  fs.writeFileSync(path.join(h.home, 'staging', xfer, 'a.txt'), 'hello\n')
+  fs.writeFileSync(path.join(h.home, 'xfers', xfer + '.json'), JSON.stringify({ id: xfer, dir: 'out', peer, conv: convId, kind: 'files', note: 'look', files: [{ path: 'a.txt', size: 6, sha256: crypto.createHash('sha256').update('hello\n').digest('hex') }], total: 6, state: 'queued', created: iso(), attempts: 0, sends: 0 }))
+  fs.mkdirSync(path.join(h.home, 'requests'), { recursive: true })
+  const src = path.join(h.home, 'src.txt'); fs.writeFileSync(src, 'hello\n')
+  fs.writeFileSync(path.join(h.home, 'requests', '1-replay.json'), JSON.stringify({ type: 'handoff', peer: 'ben', kind: 'files', note: 'look', files: [{ rel: 'a.txt', abs: src, sha256: crypto.createHash('sha256').update('hello\n').digest('hex') }], convId }))
+  const d = await startDaemon(h)
+  await until(() => d.requestsLeft() === 0, 5000, 'the replayed request handled')
+  const c = d.conv(convId)
+  assert.equal(c.status, 'closed')
+  assert.match(c.report, /^Not sent: Tincan stopped while preparing these files/)
+  const outs = fs.readdirSync(path.join(h.home, 'xfers')).filter(n => /^[a-f0-9]{12}\.json$/.test(n)).map(n => readJSON(path.join(h.home, 'xfers', n)))
+  assert.equal(outs.length, 1, 'nothing was staged again')
+  assert.equal(outs[0].state, 'failed')
+  assert.match(fs.readFileSync(path.join(h.home, 'tincan.log'), 'utf8'), /skipped a request that already ran/)
+
+  // A normal handoff now: saved as open with its attachment once the files are staged; a file name
+  // with a never-share value is refused before anything is staged.
+  fs.writeFileSync(path.join(h.home, 'profile.md'), '# Brief\n## Never share\n- code word: ORANGE-77\n')
+  const sha = crypto.createHash('sha256').update('hello\n').digest('hex')
+  d.request({ type: 'handoff', peer: 'ben', kind: 'files', note: 'ok', files: [{ rel: 'b.txt', abs: src, sha256: sha }], convId: 'bbbbbbbbbb04' })
+  d.request({ type: 'handoff', peer: 'ben', kind: 'files', note: 'ok', files: [{ rel: 'orange-77.txt', abs: src, sha256: sha }], convId: 'bbbbbbbbbb05' })
+  const ok = await until(() => d.conv('bbbbbbbbbb04')?.status === 'open' && d.conv('bbbbbbbbbb04'), 5000, 'staged handoff')
+  assert.equal(ok.attachments.length, 1)
+  assert.deepEqual(ok.attachments[0].files, ['b.txt'])
+  const bad = await until(() => d.conv('bbbbbbbbbb05'), 5000, 'refused handoff')
+  assert.equal(bad.status, 'closed')
+  assert.match(bad.report, /^Not started: a file name contains something from your never-share list/)
+  assert.ok(!bad.report.toLowerCase().includes('orange'))
+  await d.stop()
+})

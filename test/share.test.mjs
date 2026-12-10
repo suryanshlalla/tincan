@@ -81,6 +81,13 @@ test('links, agent config, private names, secrets, never-share values, binaries 
   }
 })
 
+test('a never-share value in a file or folder name keeps it out of the snapshot (v0.7 review #5)', async () => {
+  const r = repo({ 'ok.js': 'fine\n', 'ORANGE-WALRUS-77-notes.txt': 'plain\n', 'orange walrus 77/a.js': 'plain\n' })
+  const snap = await buildSnapshot(PEER, [r.dir], opts({ neverShare: ['ORANGE-WALRUS-77'] }))
+  assert.deepEqual(files(snap), [`${path.basename(r.dir)}/ok.js`])
+  assert.ok(!fs.readdirSync(snap.dir, { recursive: true }).map(String).some(f => /walrus/i.test(f)))
+})
+
 test('a subfolder shares only that subfolder; duplicate names get -2', async () => {
   const a = repo({ 'api/server.js': 'a\n', 'other/secret.js': 'canary-outside\n' })
   const b = repo({ 'api/client.js': 'b\n' })

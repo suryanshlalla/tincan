@@ -623,3 +623,66 @@ test('redactValues and findValue: lookalikes are cut from text, the rest stays a
   assert.equal(findValue('ΣΟΦΟΣ', ['σοφοσ']), 'σοφοσ')
   assert.equal(redactValues('name ΣΟΦΟΣ.', ['σοφος']), 'name [withheld].')
 })
+
+// ---------- v0.7 review (second round) ----------
+
+// #5: a file's path is sent too, so a never-share value in a name is refused like one in the contents.
+test('scanFiles and makePatch refuse a never-share value in a file or folder name, without naming the value', async () => {
+  const d = tmp()
+  const files = [{ rel: 'ORANGE-77-notes.txt', abs: write(d, 'ORANGE-77-notes.txt', 'plain text\n') },
+    { rel: 'orange 77/a.txt', abs: write(d, 'orange 77/a.txt', 'plain\n') },
+    { rel: 'ok.txt', abs: write(d, 'ok.txt', 'plain\n') }]
+  const r = scanFiles(files, { neverShare: ['ORANGE-77'] })
+  assert.deepEqual(r.ok.map(f => f.rel), ['ok.txt'])
+  assert.equal(r.refused.length, 2)
+  for (const x of r.refused) assert.equal(x.reason, 'name contains a value you marked as never share')
+  const g = repo()
+  write(g, 'Orange_77.md', 'nothing secret inside\n')
+  await assert.rejects(makePatch(g, { neverShare: ['ORANGE-77'] }), (e) => /never share/.test(e.message) && !/orange/i.test(e.message))
+})
+
+// #9: more agent and tool config files and folders.
+test('agent config: Cline, Roo, Zed, Cargo, pnpm, opencode and friends are recognised', () => {
+  for (const p of ['.clinerules', '.clinerules/rules.md', '.roo/rules/a.md', '.roomodes', '.zed/settings.json', '.cargo/config.toml', 'sub/.cargo/config',
+    '.pnpmfile.cjs', 'opencode.json', 'opencode.jsonc', '.opencode/agent.md', '.continue/config.yaml', '.aider.conf.yml', '.github/copilot-instructions.md',
+    '.vscode/settings.json', '.idea/workspace.xml', '.envrc', '.tool-versions', '.npmrc', '.yarnrc.yml', '.yarn/plugins/x.cjs', '.kiro/steering/a.md',
+    '.amazonq/rules/a.md', '.junie/guidelines.md', '.goosehints', '.rules', 'bunfig.toml', '.pre-commit-config.yaml']) {
+    assert.ok(isAgentConfig(p), p)
+  }
+  for (const p of ['src/cargo.rs', 'docs/roo.md', 'opencode.md', 'rules.txt', 'zed.js']) assert.ok(!isAgentConfig(p), p)
+})
+
+// #11: findValue matches without a regex per value, with the same answers as the regex rules
+// (4+ letters/digits: any separators between them; under 6: standing alone; under 4: as written).
+test('findValue agrees with the regex rules on random text', async () => {
+  const { findValue, foldText } = await import('../lib/scan.js')
+  const ref = (text, value) => {
+    const v = foldText(value.trim())
+    const chars = [...v].filter(c => /[\p{L}\p{N}]/u.test(c))
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const body = chars.length >= 4 ? chars.map(esc).join('[^\\p{L}\\p{N}]*') : esc(v)
+    const src = chars.length >= 6 ? body : '(?<![\\p{L}\\p{N}])' + body + '(?![\\p{L}\\p{N}])'
+    return new RegExp(src, 'u').test(foldText(text))
+  }
+  const alphabet = ['4', '8', '2', '1', 'a', 'b', ' ', '-', '_', '​', '٤', 'Ａ', 'é', '😀', '.', 'x']
+  let seed = 7
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n }
+  const str = (len) => Array.from({ length: len }, () => alphabet[rnd(alphabet.length)]).join('')
+  const values = ['4821', '48', 'ab', 'a-b', '48a21', 'aaaa', '4821ab', 'ab 4821 x', '😀a', 'x.x']
+  for (let i = 0; i < 3000; i++) {
+    const text = str(1 + rnd(30))
+    for (const v of values) assert.equal(findValue(text, [v]) === v, ref(text, v), JSON.stringify([text, v]))
+  }
+})
+
+test('findValue stays fast on a big text full of digits and separators', async () => {
+  const { findValue } = await import('../lib/scan.js')
+  // ~5 MB of digits, other-script digits and separators: with one regex per value this took
+  // over 20 seconds for 40 values.
+  const text = '4 ٤ 4-4​'.repeat(500000)
+  const values = Array.from({ length: 40 }, (_, i) => '4444' + String(i).padStart(4, '0') + 'zz')
+  const t0 = Date.now()
+  assert.equal(scanText(text, { neverShare: values }), null)
+  assert.equal(findValue(text, [...values, '4444']), '4444')
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`)
+})

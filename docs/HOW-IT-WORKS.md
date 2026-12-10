@@ -58,13 +58,13 @@ Messages to an offline friend wait in `outbox/` and are resent until acked, for 
 
 ## A handoff or review
 
-1. The `send` or `review` tool collects the files (or a git patch against a base branch, including uncommitted and untracked, not ignored, files), scans them, and asks you in a Claude Code confirmation dialog with the list and size. A relative `repo` is relative to the project folder.
-2. Only your yes in the dialog sends it. Where no dialog can be shown, the tool returns the list and a random confirm code instead, and is called again with the code after you agree; each code works once, for 10 minutes, for exactly that content. The daemon stages the files and opens a new conversation of kind `files` or `review`. If it can't (the files changed, the friend was removed), the conversation is still created, closed, with the reason as its report.
+1. The `send` or `review` tool collects the files (or a git patch against a base branch, including uncommitted and untracked, not ignored, files), scans their contents and their names (a never-share value in a file or folder name is refused too, without repeating it), and asks you in a Claude Code confirmation dialog with the list and size. A relative `repo` is relative to the project folder.
+2. Only your yes in the dialog sends it. Where no dialog can be shown, the tool returns the list and a random confirm code instead, and is called again with the code after you agree; each code works once, for 10 minutes, for exactly that content. The daemon checks the file names again, saves a new conversation of kind `files` or `review` (status `staging`), then stages the files and opens it. If it can't (the files changed, the friend was removed), the conversation is still created, closed, with the reason as its report. Saving first means a request replayed after a crash is skipped instead of staging the files twice; a conversation still `staging` at the next start is closed and its staged files cancelled before the network starts, so nothing half-prepared goes out.
 3. The sender streams `xfer` (header with file list, sizes, sha256), then `chunk` pieces of 36 KB, then `xdone`.
 4. The receiver validates every field, writes chunks in order, checks sizes and sha256, then moves the folder to quarantine and sends `xack`.
 5. Each handoff asks the receiver yes, always or no, until they answer always for that friend and kind (files or review). Only those exact words count. The yes is saved on the conversation (`consented`); the worker never runs without it. The files stay in quarantine either way. Nothing is run.
 6. On yes, the worker reviews the files. For `review` it reads the patch. For `files` it checks whether the scripts would run on this machine, using an environment card (`lib/envcard.js`). It returns one JSON object with findings, a summary, questions and a fit note, all capped. This goes back as the final message, and becomes the sender's report.
-7. To use received files, call `accept` with a folder. It moves them into a new subfolder and never overwrites unless told. Files that would configure an agent or tool (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar) stay in quarantine.
+7. To use received files, call `accept` with a folder. It moves them into a new subfolder and never overwrites unless told. Files that would configure an agent or tool (`.claude/`, `CLAUDE.md`, `.mcp.json`, `.clinerules`, `.vscode/`, `.cargo/`, git hooks and similar; the list is `AGENT_CONFIG` in `lib/scan.js`) stay in quarantine.
 
 Limits: 100 files, 5 MB per handoff and per file, 200 characters per path. Quota per friend: 5 handoffs a day and 50 MB in quarantine. Up to 3 resends for lost or corrupt data. No partial resume: a whole resend is simpler and cheap at 5 MB.
 
@@ -87,7 +87,7 @@ The friend lists folders per contact in `shares.json`, by hand or with `/tincan:
 - `~` is expanded and the real path is resolved. It must be a folder inside a git work tree. The whole disk, the home folder, anything inside or containing `~/.tincan`, `~/.claude`, `~/.ssh`, `~/.aws`, `~/.gnupg` or `~/.config`, and credential folders are refused.
 - The committed files are listed with `git ls-tree` first: more than 3,000 files (files too big to copy included) or 30 MB stops with an error that asks for a narrower folder, before anything is written.
 - Each file's committed bytes are read with `git cat-file --batch` (argument arrays, no shell, timeouts). No filters run, so a git-crypt or LFS file stays as it was committed, and `export-subst` placeholders are not filled in. Links, submodules and files over 512 KB are never written. Uncommitted edits and ignored files never enter.
-- Agent and tool config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar), private-looking names (`.env*`, `*.env`, keys, certificates), compressed archives, binaries, files over 512 KB, and files matching a secret pattern or a never-share value are deleted.
+- Agent and tool config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar), private-looking names (`.env*`, `*.env`, keys, certificates), compressed archives, binaries, files over 512 KB, and files matching a secret pattern or a never-share value (in their contents or their name) are deleted.
 - The snapshot is built in a temporary folder and renamed into place. Its name is a hash of the folders, each repository's HEAD, the limits and the never-share values, so it is reused until one of them changes. Older snapshots for that friend are deleted, and so are snapshots of friends who no longer have shares.
 
 ## Notices
@@ -104,20 +104,20 @@ At start the daemon rebuilds the index and resumes conversations that still owe 
 
 1. One side makes a random 16-character code (80 bits, no I, O, 0 or 1) and joins a DHT topic derived from it. The window is 10 minutes. Opening it also forgets which keys the firewall refused before, so a friend you removed can pair again without a restart.
 2. Both sides derive a topic and a proof key from the code with scrypt (N=2^15).
-3. A stranger who connects during the window gets a proof bound to both public keys and has 15 seconds to prove it knows the same code. Otherwise the connection is dropped.
-4. Each side saves the other's public key. The code is never needed again. If one side still had the other as a contact (only the other removed it), it answers a proof with its own, so pairing again works. Contact names are unique ignoring case.
+3. A stranger who connects during the window gets a proof bound to both public keys, without a name (`p1`), and has 15 seconds to prove it knows the same code. Otherwise the connection is dropped. Only after their proof checks out does each side send its name (`name`, `proof`).
+4. Each side saves the other's public key. The code is never needed again. If one side still had the other as a contact (only the other removed it), it answers a proof with its own, so pairing again works. The other way round, the side that kept the contact only says `hello`; a `hello` from a stranger during the window gets the proof in the older form (`proof` with no name), which Tincan 0.7.0 answers with its own proof, so this works with 0.7.0 too. If such a friend still times out, the log says to ask them to update, or to remove you and pair again. Contact names are unique ignoring case.
 5. Both see a safety code: three groups of four digits from SHA-256 over the two public keys. You compare it out loud.
 
 Outside a pairing window, the swarm firewall rejects every key that is not a saved contact.
 
 ## Wire protocol
 
-Hyperswarm connections are Noise-encrypted. On top, one JSON object per line, at most 64 KB per line. Oversized lines are dropped.
+Hyperswarm connections are Noise-encrypted. On top, one JSON object per line, at most 64 KB per line. Oversized lines are dropped. Every id (`id`, `conv`, `xfer`) must be a string of 12 hex characters; a message with an id of any other type (an array, say) is dropped.
 
 | Type | Meaning |
 | --- | --- |
 | `hello` | Sent on connect to contacts. `v: 3`, `caps: ['xfer', 'ask']`, `agent: 'tincan/<version>'`. Older peers ignore the extra fields. Caps and version are saved on the contact. If a peer lacks `xfer`, a handoff to it fails with a message to update, instead of retrying for 14 days; if it lacks `ask`, the `ask` tool says to update. |
-| `pair` | Pairing: name and proof, during a pairing window only. |
+| `pair` | Pairing, during a pairing window only: `p1` (a proof, no name) first, then `name` and `proof` once the other side's proof checked out. |
 | `msg` | A conversation message: `id`, `conv`, `text`, `end`, `at`. Text is capped at 8000 characters on receipt. |
 | `msg` with `hold: true` | "I am checking with my human." The receiver stores it and does not reply, so nothing moves on while you decide. |
 | `msg` with `kind` | `ask` opens a question about shared code (text up to 2000 characters, honoured only on a new conversation). `answer` carries the cited answer; `no-answer` a decline or "couldn't answer". |
