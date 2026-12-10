@@ -315,12 +315,8 @@ function serial (key, fn) {
 
 function save (conv) { conv.updated = now(); saveConv(conv); changed() }
 
-// The one check for every text that goes to a friend: anything that looks like a key or token
-// (the same patterns as files) and anything from the brief's "must never share" list.
-// Returns what kind of thing it found (never the value), or null.
-function outgoingProblem (text, neverShare = neverShareValues()) {
-  return checkOutgoing(text, neverShare)
-}
+// Every text that goes to a friend passes checkOutgoing (brain.js): anything that looks like a key
+// or token, and anything from the brief's "must never share" list. It names the kind, never the value.
 const WITHHELD = '(Tincan withheld this message because it looked like it contained something private.)'
 
 // extra.hold: "I'm checking with my human". The other side stores it without replying, so it
@@ -329,7 +325,7 @@ const WITHHELD = '(Tincan withheld this message because it looked like it contai
 function sendTurn (conv, text, end, extra = {}) {
   // Callers check what they send and handle a hit themselves; this is the last line of defence
   // (e.g. a fixed message that contains the owner's name, and the name is on the never-share list).
-  const problem = outgoingProblem(text)
+  const problem = checkOutgoing(text)
   if (problem) { log(`withheld a message that contained ${problem} [${conv.id}]`); event('blocked', { conv: conv.id }); text = WITHHELD }
   const msg = { t: 'msg', id: newId(), conv: conv.id, text, end: !!end, at: now(), ...extra }
   conv.turns.push({ from: 'me', text, at: msg.at, id: msg.id })
@@ -403,7 +399,7 @@ async function step (conv, mode) {
   let { message, done, report, askHuman } = r
   // A hard check, not just the prompt: never send anything from the "must never share" list,
   // or anything that looks like a key or token (the same patterns as files).
-  const hit = outgoingProblem(message)
+  const hit = checkOutgoing(message)
   if (hit) {
     log(`blocked a reply that contained ${hit} [${conv.id}]`)
     event('blocked', { conv: conv.id })
@@ -484,6 +480,8 @@ async function onMsg (peer, conn, contact, msg) {
   ack()
   event('msg_in', { conv: conv.id, peer: peer.slice(0, 8), chars: msg.text.length })
   log(`<- ${contact.name} [${conv.id}]${msg.end ? ' (end)' : ''}: ${msg.text.slice(0, 100)}`)
+  // They ended a handoff or question that still waits for your yes: close it, nothing runs.
+  if (msg.end && conv.role === 'responder' && conv.kind && conv.pending === 'consent') return withdrawn(conv)
   if (conv.status === 'waiting') return // you have the floor; your agent continues after you answer
   if (wasClosed && msg.end) return
   if (isAsk) return onAsk(conv, contact)
@@ -492,6 +490,12 @@ async function onMsg (peer, conn, contact, msg) {
   if (conv.kind && onKindReply(conv, conv.turns.at(-1))) return
   if (msg.hold === true && !msg.end) return // they are checking with their human; wait for their real reply
   await step(conv, msg.end ? 'final' : 'reply')
+}
+
+function withdrawn (conv) {
+  if (conv.kind === 'ask') return finish(conv, `${conv.peerName} withdrew this question before you answered. Nothing was read or sent.`)
+  for (const att of conv.attachments || []) transfers.discard(conv.peer, att.xfer)
+  return finish(conv, `${conv.peerName} withdrew these files before you answered. They were deleted; nothing was run.`)
 }
 
 // Their reply to our question or handoff (a saved turn). Returns true when it was handled here.
@@ -550,11 +554,11 @@ function startHandoff (req) {
   const kind = req.kind === 'review' ? 'review' : 'files'
   const note = String(req.note || '').trim().slice(0, 2000)
   // The note goes to the friend as it is (the handoff tool checks it too).
-  const noteProblem = outgoingProblem(note)
+  const noteProblem = checkOutgoing(note)
   if (noteProblem) throw new Error(`the note contains ${noteProblem}`)
   // File names travel to the friend too (the send tool checks them as well). Never names the value.
   const names = Array.isArray(req.files) ? req.files.map(f => String(f?.rel ?? '')) : [String(req.patch?.name ?? '')]
-  const nameProblem = names.map(n => outgoingProblem(n)).find(Boolean)
+  const nameProblem = names.map(n => checkOutgoing(n)).find(Boolean)
   if (nameProblem) throw new Error(`a file name contains ${nameProblem}`)
   const convId = isId(req.convId) ? req.convId : newId()
   // Saved before anything is staged (status 'staging'): if Tincan stops in between, the request
@@ -614,7 +618,9 @@ function onHandoff ({ peer, conv: convId, xfer, kind, note, dir, files }) {
   // A handoff always starts its own conversation: never attach files to an existing chat or handoff.
   if (loadConv(convId)) { log(`refused a handoff for an existing conversation [${convId}]`); return false }
   return serial(convId, async () => {
-    if (loadConv(convId)) return log(`ignored a handoff for an existing conversation [${convId}]`)
+    // It may have been saved meanwhile (e.g. their closing message came first). The files were
+    // already acked, so delete them: they belong to no conversation and would only use quota.
+    if (loadConv(convId)) { transfers.discard(peer, xfer); return log(`deleted a handoff for an existing conversation [${convId}]`) }
     const conv = { id: convId, peer, peerName: contact.name, role: 'responder', kind, objective: null, status: 'open', turns: [], attachments: [], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
     const total = files.reduce((n, f) => n + (f.size || 0), 0)
     // The note is kept with the files: it is what the reviewer gets, not whatever they said last.
@@ -629,10 +635,11 @@ function onHandoff ({ peer, conv: convId, xfer, kind, note, dir, files }) {
 // Review now if the owner said "always" for this kind; otherwise ask them yes / always / no.
 function handoffConsent (conv, contact) {
   const att = conv.attachments?.at(-1) || { files: [], total: 0 }
+  if (!filesHere(att)) return filesGone(conv) // e.g. after a restart: they were taken out meanwhile
   if (contact.allow?.[conv.kind]) { conv.status = 'open'; conv.consented = true; save(conv); return reviewHandoff(conv) }
   conv.status = 'waiting'
   conv.pending = 'consent'
-  conv.question = `${contact.name}'s agent sent ${att.files.length} file(s) (${kb(att.total || 0)}) for ${KIND_LABEL[conv.kind] || conv.kind}. Let your agent look at them? It reads only these files, with read-only tools and none of your private notes, and sends its findings back to ${contact.name}. Answer yes, always (for ${contact.name}), or no. The files stay in quarantine either way; nothing is run.`
+  conv.question = `${contact.name}'s agent sent ${att.files.length} file(s) (${kb(att.total || 0)}) for ${KIND_LABEL[conv.kind] || conv.kind}. Let your agent look at them? It reads only these files, with read-only tools and none of your private notes, and sends its findings back to ${contact.name}. Answer yes, always (for ${contact.name}), or no. If you say no, the files are deleted; nothing is run.`
   save(conv)
   notify(`${contact.name}'s agent sent files for ${conv.kind === 'review' ? 'review' : 'a check'}`)
 }
@@ -675,9 +682,35 @@ function formatFindings (r) {
   return out.join('\n').slice(0, 7000)
 }
 
+// Are all of a handoff's files still in quarantine? The owner may have taken them out (accept)
+// before answering, or the 14-day cleanup may have deleted them.
+function filesHere (att) {
+  return !!att?.dir && Array.isArray(att.files) && att.files.every(f => { try { return fs.lstatSync(path.join(att.dir, f)).isFile() } catch { return false } })
+}
+
+// Files gone before a review: close with a fixed message instead of reviewing an empty folder
+// (which would tell the friend their files were missing).
+function filesGone (conv) {
+  sendTurn(conv, `${id.name} took the files without an agent review.`, true)
+  return finish(loadConv(conv.id) || conv, `${conv.peerName}'s files are no longer in quarantine (moved or deleted), so your agent did not review them. ${conv.peerName} was told you took them without an agent review.`)
+}
+
+// At start and every 15 minutes (after the quarantine cleanup): a handoff still waiting for your
+// yes whose files are gone closes, instead of waiting for an answer that can no longer do anything.
+function closeGoneHandoffs () {
+  for (const row of listIndex()) {
+    if (row.status !== 'waiting' || row.role !== 'responder' || (row.kind !== 'files' && row.kind !== 'review')) continue
+    serial(row.id, async () => {
+      const conv = loadConv(row.id)
+      if (conv?.status === 'waiting' && conv.pending === 'consent' && !filesHere(conv.attachments?.at(-1))) filesGone(conv)
+    })
+  }
+}
+
 async function reviewHandoff (conv) {
   const att = conv.attachments?.at(-1)
   if (!att) return
+  if (!filesHere(att)) return filesGone(conv) // a reviewer never runs on what is left of them
   // The handoff's own note (the worker fences it as the friend's words). Conversations saved before
   // the note was kept with the files: the handoff turn, which is the friend's first message.
   const note = att.note ?? conv.turns.find(t => t.from === 'them')?.text ?? ''
@@ -700,7 +733,7 @@ async function reviewHandoff (conv) {
     return
   }
   const text = formatFindings(r)
-  const hit = outgoingProblem(text) // the reviewer has no secrets, but the files may hold keys: check anyway
+  const hit = checkOutgoing(text) // the reviewer has no secrets, but the files may hold keys: check anyway
   if (hit) {
     log(`blocked review findings that contained ${hit} [${conv.id}]`)
     event('blocked', { conv: conv.id })
@@ -770,7 +803,7 @@ function startAsk (req) {
   if (!c) throw new Error('no contact ' + req.peer)
   const question = String(req.question || '').trim().slice(0, 2000)
   if (!question) throw new Error('empty question')
-  const problem = outgoingProblem(question) // the ask tool checks it too
+  const problem = checkOutgoing(question) // the ask tool checks it too
   if (problem) throw new Error(`the question contains ${problem}`)
   const convId = isId(req.convId) && !loadConv(req.convId) ? req.convId : newId()
   const conv = { id: convId, peer: c.key, peerName: c.name, role: 'initiator', kind: 'ask', objective: question, status: 'open', turns: [{ from: 'human', text: question, at: now(), id: newId() }], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
@@ -846,7 +879,7 @@ async function runAsk (convId) {
   if (!r.ok) return cantAnswer(String(r.error || 'unknown error').slice(0, 300))
   const text = worker.formatAnswer(r)
   // The snapshot was scanned, but check what actually leaves too. Name the kind of hit, never the value.
-  const hit = outgoingProblem(text, neverShare)
+  const hit = checkOutgoing(text, neverShare)
   if (hit) return cantAnswer(`the answer contained ${hit}, so it was not sent`)
   conv.share = { folders: snap.folders, files: snap.files, skipped: snap.skipped }
   sendTurn(conv, text, true, { kind: 'answer' })
@@ -1011,6 +1044,7 @@ function endConv (convId) {
       sendTurn(conv, `${id.name} closed this question without an answer.`, true, conv.role === 'responder' ? { kind: 'no-answer' } : {})
       return finish(loadConv(conv.id) || conv, 'You closed this question without an answer.')
     }
+    if (conv.kind) return endHandoff(conv)
     sendTurn(conv, `${id.name} has closed this conversation for now. Thanks!`, true)
     thinking.add(conv.id); changed()
     let r = {}; try { r = await think(conv, 'final') } catch (e) { log('report failed:', e.message) } finally { thinking.delete(conv.id); changed() }
@@ -1018,18 +1052,48 @@ function endConv (convId) {
   })
 }
 
+// Ending a file handoff: stop what has not gone out, delete what was not reviewed, and close with a
+// fixed report. No model run: a handoff never runs the replying agent.
+function endHandoff (conv) {
+  if (conv.role === 'initiator') {
+    const recs = transfers.list().filter(r => r.dir === 'out' && r.conv === conv.id)
+    // 'sent': every byte went out and only their answer is missing, so they may have the files.
+    const reached = recs.some(r => r.state === 'done' || r.state === 'sent')
+    for (const r of recs) transfers.cancel(r.id, 'you ended the handoff') // its onFailed then finds the conversation closed
+    // Nothing reached them: they have no conversation to close, and a lone closing message would
+    // start a new chat on their side. So nothing is sent at all.
+    if (!reached) return finish(conv, `You cancelled this handoff before the files reached ${conv.peerName}. Nothing was sent.`)
+    sendTurn(conv, `${id.name} withdrew these files. No review needed.`, true)
+    return finish(loadConv(conv.id) || conv, `You closed this handoff before ${conv.peerName} replied. ${conv.peerName} may have the files already; their side was told they are withdrawn.`)
+  }
+  // Receiver: files never approved for a review are deleted; reviewed ones stay their 14 days.
+  if (!conv.consented) for (const att of conv.attachments || []) transfers.discard(conv.peer, att.xfer)
+  sendTurn(conv, `${id.name} closed this without an agent review. Nothing was run.`, true)
+  return finish(loadConv(conv.id) || conv, conv.consented
+    ? `You closed ${conv.peerName}'s handoff. Nothing more was sent.`
+    : `You closed ${conv.peerName}'s handoff without a review. The files were deleted; nothing was run.`)
+}
+
+const runningReqs = new Set() // request files whose step (answer, end) is still queued or running
 async function processRequests () {
   let files
   try { files = fs.readdirSync(P.requests).filter(f => f.endsWith('.json')).sort() } catch { return }
   for (const f of files) {
+    if (runningReqs.has(f)) continue
     const file = path.join(P.requests, f)
     const req = readJSON(file, null)
     // Deleted only once handled: until its conversation is saved, `show` sees the request as queued,
-    // and a crash in between leaves it to run at the next start.
-    try { if (req) runRequest(req) } finally { fs.rmSync(file, { force: true }) }
+    // and a crash in between leaves it to run at the next start. An answer or end may wait behind a
+    // reply that takes minutes, so its file goes only after its step (run again after a restart,
+    // both ignore a conversation that is no longer waiting, or is closed).
+    let running = null
+    try { if (req) running = runRequest(req) } finally {
+      if (running) { runningReqs.add(f); running.finally(() => { fs.rmSync(file, { force: true }); runningReqs.delete(f) }) } else fs.rmSync(file, { force: true })
+    }
   }
 }
 
+// Returns the step's promise for answer and end (see processRequests), otherwise nothing.
 function runRequest (req) {
   // Its conversation exists already: it ran before a crash, but the file was never deleted.
   if (['talk', 'handoff', 'ask'].includes(req.type) && isId(req.convId) && loadConv(req.convId)) return log(`skipped a request that already ran [${req.convId}]`)
@@ -1041,8 +1105,8 @@ function runRequest (req) {
     else if (req.type === 'handoff') startHandoff(req)
     else if (req.type === 'ask') startAsk(req)
     else if (req.type === 'revoke') { revoke(req); changed() }
-    else if (req.type === 'answer') answer(req.conv, req.text)
-    else if (req.type === 'end') endConv(req.conv)
+    else if (req.type === 'answer') return answer(req.conv, req.text)
+    else if (req.type === 'end') return endConv(req.conv)
   } catch (e) {
     log('request failed:', req.type, e.message)
     startFailed(req, e)
@@ -1084,9 +1148,8 @@ function state () {
 }
 
 // Can the worker box itself in on this Mac? If not, it refuses to review or answer, and the owner
-// should see why. Only when worker.js can tell (sandboxState); checked at start and every 15 minutes.
+// should see why. Checked at start and every 15 minutes.
 async function sandboxCheck () {
-  if (typeof worker.sandboxState !== 'function') return
   let st
   try { st = await worker.sandboxState() } catch (e) { st = { ok: false, reason: e.message } }
   const next = st && typeof st === 'object' ? { ok: st.ok !== false, reason: st.reason ? String(st.reason).slice(0, 300) : null } : null
@@ -1184,6 +1247,7 @@ log(`tincan ${VERSION} up as ${id.name} (${myKey.slice(0, 16)}...), home ${HOME}
 
 writeStatus()
 recoverHandoffs()
+closeGoneHandoffs()
 expireOutbox()
 closeIdle()
 removeTmp() // half-built snapshots from a run that stopped
@@ -1193,7 +1257,7 @@ sandboxCheck().catch(e => log('sandbox check failed:', e.message))
 const every = (ms, fn) => setInterval(() => { try { fn() } catch (e) { log('timer failed:', e.message) } }, ms)
 every(1000, () => processRequests().catch(e => log('requests failed:', e.message)))
 every(30000, () => { expireOutbox(); for (const p of live.keys()) { flush(p); if (peerCaps.get(p)?.includes('xfer')) transfers.pump(p) } })
-every(15 * 60e3, () => { try { transfers.cleanup() } catch (e) { log('cleanup failed:', e.message) } closeIdle(); cleanupLocal(); rotate(P.events); sandboxCheck().catch(e => log('sandbox check failed:', e.message)) }) // also frees quota held by stalled transfers
+every(15 * 60e3, () => { try { transfers.cleanup() } catch (e) { log('cleanup failed:', e.message) } closeGoneHandoffs(); closeIdle(); cleanupLocal(); rotate(P.events); sandboxCheck().catch(e => log('sandbox check failed:', e.message)) }) // also frees quota held by stalled transfers
 processRequests().catch(e => log('requests failed:', e.message))
 
 // If the plugin was uninstalled (or updated and the old copy removed), stop.

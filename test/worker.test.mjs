@@ -206,7 +206,7 @@ test('engine command uses the safe flags only', async () => {
     assert.equal(i, 0)
     const s = await sandboxState()
     assert.equal(s.ok, true)
-    assert.equal(s.sandboxed, false)
+    assert.match(s.reason, /no reviewer sandbox/)
   }
 })
 

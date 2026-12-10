@@ -32,6 +32,9 @@ const readJSON = (f, d = null) => { try { return JSON.parse(fs.readFileSync(f, '
 // trimmed environment), prints <home>/engine-reply if there is one, else a fixed reply. No model, no network.
 const ENGINE = [process.execPath, '-e', "const fs=require('fs');const ms=Number(fs.readFileSync('../engine-ms','utf8'));let r;try{r=fs.readFileSync('../engine-reply','utf8')}catch{r=JSON.stringify({message:'fake reply',ask_human:'',done:false,report:'fake report'})}process.stdin.resume();process.stdin.on('end',()=>setTimeout(()=>process.stdout.write(r),ms))"]
 
+// The same engine, but it first leaves <home>/engine-ran: proof that a model run happened.
+const MARKING_ENGINE = [ENGINE[0], ENGINE[1], "require('fs').writeFileSync('../engine-ran','1');" + ENGINE[2]]
+
 let testnet
 const daemons = []
 const swarms = []
@@ -121,6 +124,7 @@ async function friend (daemonKey, kp = hcrypto.keyPair()) {
     connectedAt,
     closedAt: () => state.closedAt, // when the first connection closed (0 while open)
     send: (obj) => conn.write(JSON.stringify(obj) + '\n'),
+    sendAll: (objs) => conn.write(objs.map(o => JSON.stringify(o) + '\n').join('')),
     waitFor: (pred, ms, what) => until(() => got.find(pred), ms, what),
     close: () => swarm.destroy()
   }
@@ -151,9 +155,11 @@ test('the app: a request for "//" (or other odd paths) does not kill the daemon 
 test('restart: consent is never assumed, unreported endings get reports, stale ones close (Fable #1, #3, #19)', async () => {
   const peer = hex(hcrypto.keyPair()).publicKey
   const base = { peer, peerName: 'ben', created: iso(DAY), updated: iso(DAY), maxTurns: 12 }
+  const files = fs.mkdtempSync(path.join(scratch, 'review-'))
+  fs.writeFileSync(path.join(files, 'a.js'), 'x\n')
   const convs = [
     // A review that arrived but was never approved (e.g. "busy" closed it and it was reopened in v0.6).
-    { ...base, id: 'aaaaaaaaaaa1', role: 'responder', kind: 'review', status: 'open', objective: null, attachments: [{ xfer: 'bbbbbbbbbbb1', dir: path.join(scratch, 'nowhere'), files: ['a.js'], total: 10 }], turns: [{ from: 'them', text: '[1 file(s)] check', at: iso(DAY), id: 'cccccccccc01' }] },
+    { ...base, id: 'aaaaaaaaaaa1', role: 'responder', kind: 'review', status: 'open', objective: null, attachments: [{ xfer: 'bbbbbbbbbbb1', dir: files, files: ['a.js'], total: 10 }], turns: [{ from: 'them', text: '[1 file(s)] check', at: iso(DAY), id: 'cccccccccc01' }] },
     // A chat whose last message was sent with end, but the report was never written.
     { ...base, id: 'aaaaaaaaaaa2', role: 'initiator', objective: 'find X', status: 'closed', report: null, turns: [{ from: 'human', text: 'find X', at: iso(DAY), id: 'cccccccccc02' }, { from: 'me', text: 'bye', at: iso(DAY), id: 'cccccccccc03' }] },
     // Our question; their answer was saved, then the daemon stopped before writing the report.
@@ -185,7 +191,9 @@ test('restart: consent is never assumed, unreported endings get reports, stale o
 test('busy never closes a question waiting for consent; flooding a conversation is capped (Fable #1, #7, #9)', async () => {
   const kp = hcrypto.keyPair()
   const peer = b4a.toString(kp.publicKey, 'hex')
-  const waiting = { id: 'dddddddddd01', peer, peerName: 'ben', role: 'responder', kind: 'files', objective: null, status: 'waiting', pending: 'consent', question: 'Let your agent look? Answer yes, always (for ben), or no.', created: iso(), updated: iso(), maxTurns: 12, attachments: [], turns: [{ from: 'them', text: '[1 file(s)]', at: iso(), id: 'eeeeeeeeee01' }] }
+  const files = fs.mkdtempSync(path.join(scratch, 'files-'))
+  fs.writeFileSync(path.join(files, 'a.js'), 'x\n')
+  const waiting = { id: 'dddddddddd01', peer, peerName: 'ben', role: 'responder', kind: 'files', objective: null, status: 'waiting', pending: 'consent', question: 'Let your agent look? Answer yes, always (for ben), or no.', created: iso(), updated: iso(), maxTurns: 12, attachments: [{ xfer: 'eeeeeeeeee09', dir: files, files: ['a.js'], total: 2 }], turns: [{ from: 'them', text: '[1 file(s)]', at: iso(), id: 'eeeeeeeeee01' }] }
   // Our agent asked the owner (ask_human) and sent a hold note; their side refused the note.
   const askingOwner = { id: 'dddddddddd04', peer, peerName: 'ben', role: 'initiator', objective: 'x', status: 'waiting', question: 'Agree to Thursday?', created: iso(), updated: iso(), maxTurns: 12, turns: [{ from: 'human', text: 'x', at: iso(), id: 'eeeeeeeeee02' }, { from: 'them', text: 'Thursday?', at: iso(), id: 'eeeeeeeeee03' }, { from: 'me', text: 'Let me check with dee.', at: iso(), id: 'eeeeeeeeee04' }] }
   const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [waiting, askingOwner], engineMs: 3000 }))
@@ -509,9 +517,15 @@ test('per-friend limits: new conversations, questions and messages over the limi
 
 test('consent: only a plain yes, always or no counts', async () => {
   const peer = hex(hcrypto.keyPair()).publicKey
-  // Files that arrived for a check; their folder is gone, so an approved review fails at once (no model run).
-  const handoff = (id) => ({ id, peer, peerName: 'ben', role: 'responder', kind: 'files', objective: null, status: 'waiting', pending: 'consent', question: 'Let your agent look at them? Answer yes, always (for ben), or no.', created: iso(), updated: iso(), maxTurns: 12, attachments: [{ xfer: 'bbbbbbbbbb' + id.slice(-2), dir: path.join(scratch, 'gone'), files: ['a.js'], total: 10, note: 'check' }], turns: [{ from: 'them', text: '[1 file(s)] check', at: iso(), id: 'c0000000' + id.slice(-4) }] })
+  // Files that arrived for a check. Their folder is deleted once the daemon is up, so an approved
+  // review closes at once (no model run).
+  const files = fs.mkdtempSync(path.join(scratch, 'consent-'))
+  fs.writeFileSync(path.join(files, 'a.js'), 'x\n')
+  const handoff = (id) => ({ id, peer, peerName: 'ben', role: 'responder', kind: 'files', objective: null, status: 'waiting', pending: 'consent', question: 'Let your agent look at them? Answer yes, always (for ben), or no.', created: iso(), updated: iso(), maxTurns: 12, attachments: [{ xfer: 'bbbbbbbbbb' + id.slice(-2), dir: files, files: ['a.js'], total: 10, note: 'check' }], turns: [{ from: 'them', text: '[1 file(s)] check', at: iso(), id: 'c0000000' + id.slice(-4) }] })
   const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [handoff('a0000000c001'), handoff('a0000000c002'), handoff('a0000000c003')] }))
+  await sleep(500) // past the start-up check for handoffs whose files are gone
+  assert.equal(d.conv('a0000000c001').status, 'waiting')
+  fs.rmSync(files, { recursive: true, force: true })
   const answer = async (conv, text) => { d.request({ type: 'answer', conv, text }); await until(() => d.requestsLeft() === 0, 5000, 'request handled'); await sleep(300) }
   for (const text of ['yes please?', 'sure', 'ok', 'yes, but only a.js', 'y', 'yes yes']) {
     await answer('a0000000c001', text)
@@ -525,6 +539,7 @@ test('consent: only a plain yes, always or no counts', async () => {
   await answer('a0000000c001', '  Yes. ')
   const yes = await until(() => d.conv('a0000000c001')?.consented && d.conv('a0000000c001'), 5000, 'yes accepted')
   assert.ok(yes.turns.some(t => t.from === 'human' && t.text === 'Yes.'))
+  assert.match((await until(() => d.conv('a0000000c001')?.report && d.conv('a0000000c001'), 5000, 'closed')).report, /no longer in quarantine/)
   assert.ok(!d.contacts().ben.allow, '"yes" is for this time only')
 
   await answer('a0000000c002', 'always!')
@@ -673,5 +688,133 @@ test('handoff: a crash while staging never stages twice; the half-staged handoff
   assert.equal(bad.status, 'closed')
   assert.match(bad.report, /^Not started: a file name contains something from your never-share list/)
   assert.ok(!bad.report.toLowerCase().includes('orange'))
+  await d.stop()
+})
+
+// A friend's handoff on the wire: header, one chunk per file, done. Returns the transfer id.
+function handoffMsgs (conv, files, note = 'please check') {
+  const xfer = newId()
+  const list = Object.entries(files).map(([p, text]) => ({ path: p, size: Buffer.byteLength(text), sha256: crypto.createHash('sha256').update(text).digest('hex') }))
+  return {
+    xfer,
+    msgs: [
+      { t: 'xfer', id: xfer, conv, kind: 'files', note, files: list, total: list.reduce((n, f) => n + f.size, 0) },
+      ...Object.values(files).map((text, i) => ({ t: 'chunk', xfer, i, off: 0, data: Buffer.from(text).toString('base64') })),
+      { t: 'xdone', xfer }
+    ]
+  }
+}
+
+// v0.7.1 E1: ending a handoff never runs the agent, and stops what has not gone out yet.
+test('ending a staged handoff to an offline friend delivers nothing on reconnect and spawns no engine', async () => {
+  const kp = hcrypto.keyPair()
+  const peer = b4a.toString(kp.publicKey, 'hex')
+  const h = makeHome({ contacts: { ben: peer }, config: { engine: MARKING_ENGINE } })
+  const src = path.join(h.home, 'src.txt'); fs.writeFileSync(src, 'hello\n')
+  const sha = crypto.createHash('sha256').update('hello\n').digest('hex')
+  const d = await startDaemon(h)
+  const convId = 'e1e1e1e1e101'
+  d.request({ type: 'handoff', peer: 'ben', kind: 'files', note: 'look', files: [{ rel: 'a.txt', abs: src, sha256: sha }], convId })
+  await until(() => d.conv(convId)?.status === 'open', 5000, 'staged')
+  d.request({ type: 'end', conv: convId })
+  const c = await until(() => d.conv(convId)?.status === 'closed' && d.conv(convId), 5000, 'ended')
+  assert.match(c.report, /^You cancelled this handoff before the files reached ben\. Nothing was sent\./)
+  const recs = fs.readdirSync(path.join(h.home, 'xfers')).map(n => readJSON(path.join(h.home, 'xfers', n)))
+  assert.deepEqual(recs.map(r => r.state), ['failed'])
+  // The friend comes online: nothing arrives, not the files and not a closing message.
+  const f = await friend(d.key, kp)
+  await f.waitFor(m => m.t === 'hello', 20000, 'hello')
+  f.send({ t: 'hello', v: 3, caps: ['xfer', 'ask'], agent: 'tincan/0.7.1' })
+  await sleep(2500)
+  assert.deepEqual(f.got.filter(m => m.t !== 'hello'), [])
+  assert.equal(d.conv(convId).report, c.report, 'the report is the fixed one (onFailed did not replace it)')
+  assert.ok(!fs.existsSync(path.join(h.home, 'engine-ran')), 'no model run')
+  await d.stop()
+})
+
+// v0.7.1 E1 (receiving side): ending, or the sender withdrawing, deletes files nobody approved;
+// files for a conversation that exists by the time they arrive are deleted, never orphaned.
+test('handoff: ended or withdrawn before consent, the files are deleted and nothing runs', async () => {
+  const kp = hcrypto.keyPair()
+  const peer = b4a.toString(kp.publicKey, 'hex')
+  const h = makeHome({ contacts: { ben: peer }, config: { engine: MARKING_ENGINE } })
+  const d = await startDaemon(h)
+  const f = await friend(d.key, kp)
+  await f.waitFor(m => m.t === 'hello', 20000, 'hello')
+  const receive = async (conv) => {
+    const { xfer, msgs } = handoffMsgs(conv, { 'a.txt': 'one\n' })
+    for (const m of msgs) f.send(m)
+    await f.waitFor(m => m.t === 'xack' && m.xfer === xfer && m.ok === true, 10000, 'files acked')
+    return until(() => d.conv(conv)?.pending === 'consent' && d.conv(conv), 5000, 'consent question')
+  }
+  // The owner ends it before answering.
+  const ended = await receive('e1e1e1e1e111')
+  assert.match(ended.question, /If you say no, the files are deleted; nothing is run\./)
+  const dir1 = ended.attachments[0].dir
+  assert.ok(fs.existsSync(path.join(dir1, 'a.txt')))
+  d.request({ type: 'end', conv: ended.id })
+  const closed = await until(() => d.conv(ended.id)?.status === 'closed' && d.conv(ended.id), 5000, 'ended')
+  assert.match(closed.report, /without a review\. The files were deleted; nothing was run\./)
+  assert.ok(!fs.existsSync(dir1), 'files deleted')
+  const bye = await f.waitFor(m => m.t === 'msg' && m.conv === ended.id, 5000, 'closing message')
+  assert.equal(bye.end, true)
+  assert.equal(bye.text, 'dee closed this without an agent review. Nothing was run.')
+
+  // The sender withdraws before the owner answers.
+  const pulled = await receive('e1e1e1e1e112')
+  f.send(msg(pulled.id, 'ben withdrew these files. No review needed.', { end: true }))
+  const gone = await until(() => d.conv(pulled.id)?.status === 'closed' && d.conv(pulled.id), 5000, 'withdrawn')
+  assert.match(gone.report, /^ben withdrew these files before you answered\. They were deleted; nothing was run\./)
+  assert.ok(!fs.existsSync(pulled.attachments[0].dir), 'files deleted')
+
+  // A message and files for the same new conversation in one packet: the message saves the
+  // conversation first, so the files are refused or deleted, never left without a conversation.
+  const conv = 'e1e1e1e1e113'
+  const { xfer, msgs } = handoffMsgs(conv, { 'b.txt': 'two\n' })
+  f.sendAll([msg(conv, 'checking', { hold: true }), ...msgs])
+  await f.waitFor(m => m.t === 'xack' && m.xfer === xfer, 10000, 'xack')
+  await sleep(500)
+  assert.ok(!fs.existsSync(path.join(h.home, 'quarantine', peer.slice(0, 16), xfer)), 'no orphaned files')
+  assert.ok(!d.conv(conv).attachments?.length)
+  await sleep(500)
+  assert.ok(!fs.existsSync(path.join(h.home, 'engine-ran')), 'no model run')
+  await d.stop()
+})
+
+// v0.7.1 T1/E7: files taken out of quarantine before the yes are never "reviewed" as missing.
+test('handoff: files accepted before the yes run no reviewer; a gone handoff closes at start', async () => {
+  const kp = hcrypto.keyPair()
+  const peer = b4a.toString(kp.publicKey, 'hex')
+  const h = makeHome({ contacts: { ben: peer }, config: { engine: MARKING_ENGINE } })
+  let d = await startDaemon(h)
+  const f = await friend(d.key, kp)
+  await f.waitFor(m => m.t === 'hello', 20000, 'hello')
+  const receive = async (conv) => {
+    const { xfer, msgs } = handoffMsgs(conv, { 'a.txt': 'one\n', 'src/b.txt': 'two\n' })
+    for (const m of msgs) f.send(m)
+    await f.waitFor(m => m.t === 'xack' && m.xfer === xfer && m.ok === true, 10000, 'files acked')
+    return until(() => d.conv(conv)?.pending === 'consent' && d.conv(conv), 5000, 'consent question')
+  }
+  const first = await receive('e7e7e7e7e701')
+  const second = await receive('e7e7e7e7e702')
+  // "accept": the owner moves one file out, then says yes.
+  fs.renameSync(path.join(first.attachments[0].dir, 'a.txt'), path.join(h.home, 'taken.txt'))
+  d.request({ type: 'answer', conv: first.id, text: 'yes' })
+  const c = await until(() => d.conv(first.id)?.status === 'closed' && d.conv(first.id), 5000, 'closed')
+  assert.match(c.report, /no longer in quarantine \(moved or deleted\), so your agent did not review them/)
+  const told = await f.waitFor(m => m.t === 'msg' && m.conv === first.id, 5000, 'message to the friend')
+  assert.equal(told.text, 'dee took the files without an agent review.')
+  assert.equal(told.end, true)
+  assert.ok(!/missing|not there|does not exist/i.test(told.text + c.report))
+  assert.ok(!/review failed/.test(fs.readFileSync(path.join(h.home, 'tincan.log'), 'utf8')), 'no reviewer ran')
+
+  // The second one's files are deleted while Tincan is stopped: it closes at the next start.
+  await d.stop()
+  fs.rmSync(second.attachments[0].dir, { recursive: true, force: true })
+  d = await startDaemon(h)
+  const c2 = await until(() => d.conv(second.id)?.status === 'closed' && d.conv(second.id), 5000, 'closed at start')
+  assert.match(c2.report, /no longer in quarantine/)
+  assert.ok(!c2.consented)
+  assert.ok(!fs.existsSync(path.join(h.home, 'engine-ran')), 'no model run')
   await d.stop()
 })

@@ -76,7 +76,6 @@ test('sandbox: fails closed when sandbox-exec cannot run, says why, and tries ag
   assert.equal(r.status, 0, r.stderr)
   const out = JSON.parse(r.stdout.trim().split('\n').at(-1))
   assert.equal(out.state.ok, false)
-  assert.equal(out.state.sandboxed, false)
   assert.match(out.state.reason, /sandbox for the reviewer is not working/)
   // Not cached: each call probes again (and fails again here).
   assert.equal(out.throws.length, 2)
@@ -92,7 +91,7 @@ test('sandbox: fails closed when sandbox-exec cannot run, says why, and tries ag
 test('sandboxState: reports a working sandbox on macOS, none elsewhere', async () => {
   const s = await sandboxState({ claude: '/usr/bin/true' })
   assert.equal(s.ok, true, s.reason)
-  assert.equal(s.sandboxed, mac)
+  assert.equal(s.reason === null, mac) // elsewhere: ok, with a note that there is no sandbox
 })
 
 // v0.7 review: the probe used to run /usr/bin/true only, so a claude installed as a node script in
