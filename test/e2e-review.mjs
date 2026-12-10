@@ -121,9 +121,11 @@ try {
   const s3 = await A.call('send', { contact: 'bob', paths: [path.join(scripts, 'clean.py')], note: 'One more.' })
   const conv3 = s3.match(/conversation ([a-f0-9]{12})/)[1]
   await waitFor(B, conv3, 60000)
-  await B.call('answer', { id: conv3, answer: 'ok, but not now' })
+  // The answer tool refuses anything but yes, always or no on a consent question.
+  const vague = await B.call('answer', { id: conv3, answer: 'ok, but not now' }).then(() => null, e => e.message)
+  if (!/only yes, always or no/.test(vague || '')) throw new Error('a vague answer was taken as consent')
   await sleep(1500)
-  if (!(await B.call('inbox')).includes('Please answer only yes, always or no')) throw new Error('a vague answer was taken as consent')
+  if (!(await B.call('inbox')).includes(conv3)) throw new Error('the consent question should still be open')
   await B.call('answer', { id: conv3, answer: 'no' })
   const shown3 = await A.call('show', { id: conv3, wait_seconds: 30 })
   if (!/decided not to review/.test(shown3)) throw new Error('decline did not reach the sender: ' + shown3)
