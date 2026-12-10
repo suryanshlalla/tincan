@@ -560,7 +560,7 @@ test('outgoing check: a reply with a key or a never-share value is held back, an
   d.request({ type: 'answer', conv, text: 'try again' })
   await until(() => d.conv(conv)?.status === 'waiting' && d.conv(conv).turns.some(t => t.from === 'human'), 10000, 'held back again')
   const again = d.conv(conv)
-  assert.match(again.question, /never share/)
+  assert.match(again.question, /never-share list, so it was not sent/)
   assert.ok(!again.question.toLowerCase().includes('orange-walrus'))
   assert.ok(!again.turns.some(t => t.from === 'me'), 'nothing was sent')
   await sleep(500)

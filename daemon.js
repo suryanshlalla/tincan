@@ -21,11 +21,10 @@ import {
   loadContacts, contactByKey, findContact, loadConv, saveConv, listConvs, listIndex, rebuildIndex, markTurnDelivered, readMemory, readPrevMemory, writeMemory, updateContact,
   removeContact, renameContact, nameTaken, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event, daemonRunning
 } from './lib/store.js'
-import { think, compileMemory, agentTurns, recoverAction, roomForMessage, readProfile, engineEnv, leaksSecret, neverShareValues } from './lib/brain.js'
+import { think, compileMemory, agentTurns, recoverAction, roomForMessage, readProfile, engineEnv, neverShareValues, checkOutgoing } from './lib/brain.js'
 import { createTransfers } from './lib/transfer.js'
 import * as worker from './lib/worker.js'
 import { envCard } from './lib/envcard.js'
-import * as scan from './lib/scan.js'
 import { sharesFor, buildSnapshot, pruneSnapshots, revokeFor, removeShare, removeTmp, expandHome } from './lib/share.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -310,8 +309,7 @@ function save (conv) { conv.updated = now(); saveConv(conv); changed() }
 // (the same patterns as files) and anything from the brief's "must never share" list.
 // Returns what kind of thing it found (never the value), or null.
 function outgoingProblem (text, neverShare = neverShareValues()) {
-  if (typeof scan.checkOutgoing === 'function') return scan.checkOutgoing(text, neverShare)
-  return scan.scanText(text, { neverShare }) || (leaksSecret(text, neverShare) ? 'something from your never-share list' : null)
+  return checkOutgoing(text, neverShare)
 }
 const WITHHELD = '(Tincan withheld this message because it looked like it contained something private.)'
 
