@@ -315,7 +315,8 @@ test('mcp.js accepts \\r\\n line ends, a request split across writes, and drops 
 
 test('pure parsers in lib/ never throw on garbage and keep their invariants', async () => {
   const { safeRelPath, scanText, annotatePatch, LIMITS } = await import('../lib/scan.js')
-  const { parseReply } = await import('../lib/brain.js')
+  const { parseReply, neverShareValues, briefCheck } = await import('../lib/brain.js')
+  const { redactValues, findValue } = await import('../lib/scan.js')
   const { parseWorkerOutput, CAPS } = await import('../lib/worker.js')
   const { cmpVersion } = await import('../lib/runtime.js')
   const { versionOf } = await import('../lib/envcard.js')
@@ -340,6 +341,13 @@ test('pure parsers in lib/ never throw on garbage and keep their invariants', as
     assert.ok(!r || !r.includes(s) || s.length < 4, 'scanText must not echo input')
     assert.equal(typeof annotatePatch(s), 'string')
     assert.equal(typeof clean(s), 'string')
+    // A never-share line of garbage gives values that the matcher finds in the brief they came
+    // from (so withheldBrief hides them), and briefCheck gives only text.
+    const brief = '## Never share\n- ' + s.replace(/[\r\n]/g, ' ')
+    const nv = neverShareValues(brief)
+    for (const x of nv) assert.equal(findValue(brief, [x]), x, JSON.stringify([brief, x]))
+    assert.ok(briefCheck(brief).problems.every(p => typeof p === 'string'))
+    assert.equal(typeof redactValues(s, nv), 'string')
     const o = junk(); const cv = cmpVersion(s, o); assert.ok(cv === -1 || cv === 0 || cv === 1, 'cmpVersion returned ' + cv + ' for ' + JSON.stringify([s, o]))
     const v = versionOf(s); assert.ok(v === null || /^\d+(\.\d+)+$/.test(v))
     // Model-output parsers never throw and cap their output.

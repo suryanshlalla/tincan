@@ -200,7 +200,7 @@ const SECRETS = {
   pat: 'github_pat_' + 'x'.repeat(40),
   slack: 'xoxb-' + '1234567890-abcdefghij',
   google: 'AIza' + 'a'.repeat(35),
-  openai: 'sk-' + 'a'.repeat(30),
+  openai: 'sk-proj-' + 'aB3'.repeat(10),
   anthropic: 'sk-ant-api03-' + 'Ab_-'.repeat(10),
   stripe: 'sk_live_' + 'a'.repeat(24)
 }
@@ -527,6 +527,14 @@ test('more credential files and secret shapes are refused (tester T7)', () => {
   for (const t of ['https://user:password@example.com', 'postgres://u:${DB_PASS}@db/x', 'https://me:<token>@host', 'https://a:****@h', 'http://example.com/a@b']) assert.equal(scanText(t), null, t)
 })
 
+// v0.7.1 F11: key patterns that read ordinary code as a key.
+test('key patterns: a CSS class or a local dev URL is not a key; real ones still are', () => {
+  for (const t of ['<div class="sk-loading-spinner-container-large">', 'postgres://postgres:postgres@localhost', 'mysql://root:root@127.0.0.1/db',
+    'postgres://app:postgres@db', 'https://guest:guest@host', 'redis://admin:admin@cache']) assert.equal(scanText(t), null, t)
+  assert.equal(scanText('key ' + 'sk-ant-api03-' + 'Ab_-'.repeat(10)), 'an API key (sk-...)')
+  assert.equal(scanText('postgres://app:' + 'Xk9!q@db'), 'a URL with a password')
+})
+
 test('scanFiles returns the hash of the bytes it scanned (Fable #18)', async () => {
   const d = tmp()
   const abs = write(d, 'a.txt', 'hello')
@@ -611,14 +619,13 @@ test('scanText: invisible format characters and fullwidth forms do not hide a ke
 })
 
 test('redactValues and findValue: lookalikes are cut from text, the rest stays as written', async () => {
-  const { redactValues, findValue, hasValue } = await import('../lib/scan.js')
+  const { redactValues, findValue } = await import('../lib/scan.js')
   const v = ['4821', 'Moonshot-Delta']
   assert.equal(redactValues('pin ４８２１, code moon​shot delta, café', v), 'pin [withheld], code [withheld], café')
   assert.equal(redactValues('nothing here', v), 'nothing here')
   assert.equal(redactValues('x', []), 'x')
   assert.equal(findValue('MOONSHOT_DELTA', v), 'Moonshot-Delta')
   assert.equal(findValue('a 148210 b', v), null)
-  assert.equal(hasValue('PIN 4821', '4821'), true, 'older callers may pass text that is not lowercased')
   // Whole-text and one-character-at-a-time folding agree (Greek final sigma lowercases by context).
   assert.equal(findValue('ΣΟΦΟΣ', ['σοφοσ']), 'σοφοσ')
   assert.equal(redactValues('name ΣΟΦΟΣ.', ['σοφος']), 'name [withheld].')
@@ -652,27 +659,43 @@ test('agent config: Cline, Roo, Zed, Cargo, pnpm, opencode and friends are recog
   for (const p of ['src/cargo.rs', 'docs/roo.md', 'opencode.md', 'rules.txt', 'zed.js']) assert.ok(!isAgentConfig(p), p)
 })
 
-// #11: findValue matches without a regex per value, with the same answers as the regex rules
-// (4+ letters/digits: any separators between them; under 6: standing alone; under 4: as written).
-test('findValue agrees with the regex rules on random text', async () => {
-  const { findValue, foldText } = await import('../lib/scan.js')
+// #11: findValue and redactValues match without a regex per value, with the same answers as the
+// rules written as regexes: under 4 letters/digits, as written and standing alone; no digit, whole
+// words in order with separators between; with a digit, any separators, and under 6 not running
+// into another digit.
+test('findValue and redactValues agree with the regex rules on random text', async () => {
+  const { findValue, redactValues, foldText } = await import('../lib/scan.js')
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const alone = (src) => '(?<![\\p{L}\\p{N}])' + src + '(?![\\p{L}\\p{N}])'
   const ref = (text, value) => {
     const v = foldText(value.trim())
-    const chars = [...v].filter(c => /[\p{L}\p{N}]/u.test(c))
-    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const body = chars.length >= 4 ? chars.map(esc).join('[^\\p{L}\\p{N}]*') : esc(v)
-    const src = chars.length >= 6 ? body : '(?<![\\p{L}\\p{N}])' + body + '(?![\\p{L}\\p{N}])'
+    const words = v.match(/[\p{L}\p{N}]+/gu) || []
+    const chars = [...words.join('')]
+    let src
+    if (chars.length < 4) src = alone(esc(v))
+    else if (!/\p{N}/u.test(v)) src = alone(words.map(esc).join('[^\\p{L}\\p{N}]+'))
+    else {
+      src = chars.map(esc).join('[^\\p{L}\\p{N}]*')
+      if (chars.length < 6) src = '(?<!\\p{N})' + src + '(?!\\p{N})'
+    }
     return new RegExp(src, 'u').test(foldText(text))
   }
-  const alphabet = ['4', '8', '2', '1', 'a', 'b', ' ', '-', '_', '​', '٤', 'Ａ', 'é', '😀', '.', 'x']
+  const alphabet = ['4', '8', '2', '1', 'a', 'b', 'a', 'b', ' ', ' ', '-', '_', '​', '٤', 'Ａ', 'é', '😀', '.', 'x']
   let seed = 7
   const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n }
   const str = (len) => Array.from({ length: len }, () => alphabet[rnd(alphabet.length)]).join('')
-  const values = ['4821', '48', 'ab', 'a-b', '48a21', 'aaaa', '4821ab', 'ab 4821 x', '😀a', 'x.x']
-  for (let i = 0; i < 3000; i++) {
+  const values = ['4821', '48', 'ab', 'a-b', '48a21', 'aaaa', 'ab ba', 'abab', 'a.b.a.b', '4821ab', 'ab 4821 x', '😀a', 'x.x', '٤8', 'b48']
+  const hits = new Set()
+  for (let i = 0; i < 4000; i++) {
     const text = str(1 + rnd(30))
-    for (const v of values) assert.equal(findValue(text, [v]) === v, ref(text, v), JSON.stringify([text, v]))
+    for (const v of values) {
+      const want = ref(text, v)
+      if (want) hits.add(v)
+      assert.equal(findValue(text, [v]) === v, want, JSON.stringify([text, v]))
+      assert.equal(redactValues(text, [v]) !== text, want, 'redact ' + JSON.stringify([text, v]))
+    }
   }
+  assert.ok(hits.size >= 10, 'the random texts hit most values: ' + [...hits])
 })
 
 test('findValue stays fast on a big text full of digits and separators', async () => {

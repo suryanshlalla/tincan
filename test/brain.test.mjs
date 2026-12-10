@@ -12,7 +12,7 @@ after(() => fs.rmSync(root, { recursive: true, force: true }))
 
 const S = await import('../lib/store.js')
 const { neverShareValues, withheldBrief, leaksSecret, roomForMessage, runEngine } = await import('../lib/brain.js')
-const { scanText } = await import('../lib/scan.js')
+const { scanText, redactValues } = await import('../lib/scan.js')
 S.ensureDirs()
 
 const BRIEF = `# Brief
@@ -92,8 +92,9 @@ test('never share: heading and label spellings are all recognised', () => {
     const v = neverShareValues(`# Brief\n${head}\n- PIN: 4821\n- word "Falcon"\n`)
     assert.deepEqual(v.sort(), ['4821', 'Falcon'], head)
   }
-  // A label section ends at the next label or heading.
-  assert.deepEqual(neverShareValues('Never share:\n- PIN: 4821\nMay share:\n- Team: "Rockets"\n'), ['4821'])
+  // A label section ends at the next heading, or at a label after a blank line.
+  assert.deepEqual(neverShareValues('Never share:\n- PIN: 4821\n\nMay share:\n- Team: "Rockets"\n'), ['4821'])
+  assert.deepEqual(neverShareValues('Never share:\n- PIN: 4821\n## May share\n- Team: "Rockets"\n'), ['4821'])
   // Not a never-share heading.
   assert.deepEqual(neverShareValues('## May share\n- PIN: 4821\n'), [])
 })
@@ -115,12 +116,11 @@ test('briefCheck reports a missing or empty never-share section and never return
   assert.match(tmpl.problems[0], /names no specific values/)
   const good = briefCheck(BRIEF)
   assert.equal(good.neverShareCount, neverShareValues(BRIEF).length)
-  // The one line without a value ("Passwords, API keys, tokens", line 9) gets a hint, by number.
-  assert.equal(good.problems.length, 1)
-  assert.match(good.problems[0], /^Line\(s\) 9 of the brief name no specific value/)
+  // A category line ("Passwords, API keys, tokens") is fine as it is: no warning.
+  assert.deepEqual(good.problems, [])
   const short = briefCheck('## Never share\n- PIN: 4821\n- Initials: JK\n')
   assert.equal(short.neverShareCount, 1)
-  assert.match(short.problems[0], /1 line\(s\).*too short/)
+  assert.match(short.problems[0], /^Line\(s\) 3 of the brief hold a value too short/)
   for (const r of [none, tmpl, good, short]) {
     const json = JSON.stringify(r)
     for (const secret of ['4821', 'ORANGE', 'Ana"', 'JK"']) assert.ok(!json.includes(secret), secret)
@@ -142,25 +142,28 @@ test('never share: list items, numbers anywhere in the line, and phone numbers i
 `
   const v = neverShareValues(brief)
   const leaks = ['the pin is 4821', 'Ana is fine', 'say hi to Ben', 'call 98765 43210', 'call 9876543210', 'call +91-98765-43210',
-    'the door code is 7731', 'it pays 120000', 'Rex says hi', 'Fido and Max', 'she lives in Pune']
+    'the door code is 7731', 'it pays 120000', 'Rex says hi', 'Fido / Max', 'she lives in Pune']
   for (const t of leaks) assert.ok(checkOutgoing(t, v), t)
   // Not values: a lowercase note in brackets, filler, list words, category lines, numbers in a
   // thousands group, and short parts.
-  for (const t of ['my bank card', 'I cannot share passwords', 'none of that', 'and the rest', 'we have 000 bugs', 'Bo is 2']) {
+  for (const t of ['my bank card', 'I cannot share passwords', 'none of that', 'and the rest', 'we have 000 bugs', 'Bo is 2', 'Fido and Max']) {
     assert.equal(checkOutgoing(t, v), null, t)
   }
   for (const x of ['none', 'bank card', 'and', '000', 'Bo']) assert.ok(!v.includes(x), x)
-  // The whole phrase is still a value too.
-  assert.ok(v.includes('4821 (bank card)') && v.includes('Ana, Ben'))
+  // The whole text after the colon is not a value on its own any more: only its items are.
+  assert.ok(!v.includes('4821 (bank card)') && !v.includes('Ana, Ben'))
 })
 
-test('briefCheck names the lines that hold no value (by number, never their text)', () => {
-  const brief = '# Brief\n## Never share\n- PIN: 4821\n- my sister Priya\n### Health\n- Kids: none\n- Initials: JK\n'
+test('briefCheck warns, by line number and never the text, about lines the code does not block', () => {
+  const brief = '# Brief\n## Never share\n- PIN: 4821\n- Personal: diet, sleep\n### Health\n- Kids: none\n- Initials: QZ\n' +
+    '- Daughter: June\n- Never say "nice"\n- my 2031 plans\n- Born: 1987\n- PIN: 4821 (bank card)\n- Passwords, API keys\n'
   const r = briefCheck(brief)
-  assert.equal(r.problems.length, 2)
-  assert.match(r.problems[0], /1 line\(s\).*too short/)
-  assert.match(r.problems[1], /^Line\(s\) 4 of the brief name no specific value/, 'not the subheading, the filler line or the short one')
-  assert.ok(!JSON.stringify(r).includes('Priya'))
+  assert.deepEqual(r.problems.map(p => p.match(/^Line\(s\) ([\d, ]+) of the brief (\w+ \w+ \w+)/).slice(1)), [
+    ['4', 'have lowercase words'], ['8, 9', 'hold a name'], ['10', 'hold a year'], ['7', 'hold a value']])
+  const json = JSON.stringify(r)
+  for (const secret of ['4821', 'diet', 'sleep', 'QZ', 'June', 'nice', '2031', '1987', 'bank card']) assert.ok(!json.includes(secret), secret)
+  // A year after a colon is a value; a lowercase note in brackets and a category line are not warned about.
+  assert.ok(neverShareValues(brief).includes('1987'))
 })
 
 test('leaksSecret survives separators, invisible characters, other digits and lookalike letters', () => {
@@ -173,7 +176,9 @@ test('leaksSecret survives separators, invisible characters, other digits and lo
   assert.equal(leaksSecret('Аna says hi', v), 'Ana', 'Cyrillic A')
   assert.equal(leaksSecret('ＡＮＡ', v), 'Ana')
   // No false alarms for short values.
-  for (const t of ['order 148210', 'banana', 'A n a', 'Anabel', '14821', '48210', '4821x', 'I cannot share passwords']) assert.equal(leaksSecret(t, v), null, t)
+  for (const t of ['order 148210', 'banana', 'A n a', 'Anabel', '14821', '48210', 'I cannot share passwords']) assert.equal(leaksSecret(t, v), null, t)
+  // A short value with a digit may touch letters, not other digits.
+  for (const t of ['pin4821', '4821x']) assert.equal(leaksSecret(t, v), '4821', t)
   // Values of 2-3 letters/digits are not spread out: "48" is caught alone, not as "4 8".
   assert.equal(leaksSecret('we have 48 now', ['48']), '48')
   assert.equal(leaksSecret('4 8 people', ['48']), null)
@@ -198,6 +203,59 @@ test('withheldBrief cuts lookalike spellings too, and leaves the rest of the bri
   const w = withheldBrief(BRIEF + '- also written 4 8 2 1 and ＯＲＡＮＧＥ-77 here, café\n')
   assert.ok(!/4 8 2 1|ＯＲＡＮＧＥ/.test(w))
   assert.match(w, /also written \[withheld\] and \[withheld\] here, café/)
+})
+
+// v0.7.1: the never-share rule set, both example tables as written down for it.
+test('never share: brief line -> values (rule-set table)', () => {
+  const table = [
+    ['PIN: 4821 (bank card)', ['4821']],
+    ['Kids: Ana, Ben', ['Ana', 'Ben']],
+    ['Phone: +91 98765 43210', ['+91 98765 43210', '98765 43210', '98765', '43210']],
+    ['Door code 7731', ['7731']],
+    ['Bank: HDFC (acct 7731)', ['HDFC', 'acct 7731', '7731']],
+    ['Home address: 12 Baker Street, Pune', ['12 Baker Street', 'Pune']],
+    ['code word: ORANGE-77', ['ORANGE-77']],
+    ['Website: https://ana.dev/private', ['ana.dev/private']],
+    ['My calendar: say only free or busy', [], 'warn'],
+    ['Personal: health, family, money', [], 'warn'],
+    ['OAuth2 tokens and Base64 blobs', []],
+    ['Anything from my 2023 tax return', [], 'warn'],
+    ['Daughter: May', [], 'warn'],
+    ['Never say "ok"', ['ok'], 'warn']
+  ]
+  for (const [line, values, warn] of table) {
+    const brief = '## My agent must never share\n- ' + line + '\n'
+    assert.deepEqual(neverShareValues(brief).sort(), [...values].sort(), line)
+    const warned = briefCheck(brief).problems.some(p => p.startsWith('Line(s) 2 '))
+    assert.equal(warned, warn === 'warn', line + ': warning')
+  }
+})
+
+test('never share: value / reply -> blocked or passed (rule-set table)', () => {
+  const table = [
+    ['4821', ['the pin is 4821', '4-8-2-1', '４８２１', '48​21', 'pin4821'], ['148210']],
+    ['Theresa', ["Theresa's", 'THERESA'], ["Sure, there's a meeting"]],
+    ['Ana', ['ask Ana.'], ['banana']],
+    ['98765 43210', ['9876543210', '98765-43210'], []],
+    ['ana.dev/private', ['http://ana.dev/private'], ['https://nodejs.org/api']],
+    ['Justin', [], ['just in time']]
+  ]
+  for (const [value, blocked, passed] of table) {
+    for (const t of blocked) {
+      assert.equal(checkOutgoing(t, [value]), 'something from your never-share list', `${value} in ${t}`)
+      assert.match(redactValues(t, [value]), /\[withheld\]/, `redacted: ${t}`)
+      assert.equal(leaksSecret(redactValues(t, [value]), [value]), null, `nothing left: ${t}`)
+    }
+    for (const t of passed) {
+      assert.equal(checkOutgoing(t, [value]), null, `${value} not in ${t}`)
+      assert.equal(redactValues(t, [value]), t, `left alone: ${t}`)
+    }
+  }
+})
+
+test('never share: a label right under a bullet is a subheading; after a blank line it ends the section (F9)', () => {
+  assert.deepEqual(neverShareValues('Never share:\n- PIN: 4821\nBank:\n- acct 99887766').sort(), ['4821', '99887766'])
+  assert.deepEqual(neverShareValues('Never share:\n- PIN: 4821\n\nBank:\n- acct 99887766'), ['4821'])
 })
 
 const PEER_KEY = 'c'.repeat(64)
