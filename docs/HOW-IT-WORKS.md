@@ -35,8 +35,8 @@ The tools Claude Code gets from `mcp.js`, for your agent. Slash commands are lis
 | `talk` | Starts a conversation with a friend's agent. |
 | `ask` | Asks a friend's code a question. Answered from folders the friend shares with you. |
 | `revoke` | Takes back "always" for a friend (questions, reviews or file checks), stops sharing folders with them, or both. |
-| `send` | Hands files to a friend's agent. Two steps: preview, then confirm. |
-| `review` | Sends your branch's changes for review. Two steps: preview, then confirm. |
+| `send` | Hands files to a friend's agent. You confirm the list in a dialog first. |
+| `review` | Sends your branch's changes for review. You confirm the list in a dialog first. |
 | `accept` | Moves received files out of quarantine into a folder you name. |
 | `inbox` | Shows questions waiting for you, new reports, and conversations in progress. |
 | `list` | Lists recent conversations. |
@@ -47,7 +47,7 @@ The tools Claude Code gets from `mcp.js`, for your agent. Slash commands are lis
 ## A conversation
 
 1. You ask for a conversation. The `talk` tool writes a request. The daemon creates a conversation file with your objective as a private `human` turn.
-2. The brain runs once per turn. Its prompt holds your brief (with never-share values replaced by `[withheld]`), your rules for this friend, your notes about them, and the transcript. The transcript is one JSON object per line, so the other agent's text cannot fake a speaker. Untrusted blocks are fenced with a random nonce.
+2. The brain runs once per turn. Its prompt holds your brief, your rules for this friend, your notes about them, and the transcript, with never-share values replaced by `[withheld]` in all of them. The transcript is one JSON object per line, so the other agent's text cannot fake a speaker. Untrusted blocks are fenced with a random nonce.
 3. The brain returns one JSON object: a message, a question for you (`ask_human`), or done with a report. Output that does not parse is never sent.
 4. A reply containing a never-share value is not sent. You are asked instead.
 5. The message goes out as a `msg`. The peer saves it, then sends `ack`. Until acked, it stays in the outbox.
@@ -58,8 +58,8 @@ Messages to an offline friend wait in `outbox/` and are resent until acked, for 
 
 ## A handoff or review
 
-1. The `send` or `review` tool, without `confirm`, collects the files (or a git patch against a base branch, including uncommitted and untracked, not ignored, files), scans them, and returns the list and a confirm code. Nothing is sent. A relative `repo` is relative to the project folder.
-2. After you agree, the tool is called again with the code. Each code works once. The daemon stages the files and opens a new conversation of kind `files` or `review`. If it can't (the files changed, the friend was removed), the conversation is still created, closed, with the reason as its report.
+1. The `send` or `review` tool collects the files (or a git patch against a base branch, including uncommitted and untracked, not ignored, files), scans them, and asks you in a Claude Code confirmation dialog with the list and size. A relative `repo` is relative to the project folder.
+2. Only your yes in the dialog sends it. Where no dialog can be shown, the tool returns the list and a random confirm code instead, and is called again with the code after you agree; each code works once, for 10 minutes, for exactly that content. The daemon stages the files and opens a new conversation of kind `files` or `review`. If it can't (the files changed, the friend was removed), the conversation is still created, closed, with the reason as its report.
 3. The sender streams `xfer` (header with file list, sizes, sha256), then `chunk` pieces of 36 KB, then `xdone`.
 4. The receiver validates every field, writes chunks in order, checks sizes and sha256, then moves the folder to quarantine and sends `xack`.
 5. Each handoff asks the receiver yes, always or no, until they answer always for that friend and kind (files or review). Only those exact words count. The yes is saved on the conversation (`consented`); the worker never runs without it. The files stay in quarantine either way. Nothing is run.
@@ -87,7 +87,7 @@ The friend lists folders per contact in `shares.json`, by hand or with `/tincan:
 - `~` is expanded and the real path is resolved. It must be a folder inside a git work tree. The whole disk, the home folder, anything inside or containing `~/.tincan`, `~/.claude`, `~/.ssh`, `~/.aws`, `~/.gnupg` or `~/.config`, and credential folders are refused.
 - The committed files are listed with `git ls-tree` first: more than 3,000 files (files too big to copy included) or 30 MB stops with an error that asks for a narrower folder, before anything is written.
 - Each file's committed bytes are read with `git cat-file --batch` (argument arrays, no shell, timeouts). No filters run, so a git-crypt or LFS file stays as it was committed, and `export-subst` placeholders are not filled in. Links, submodules and files over 512 KB are never written. Uncommitted edits and ignored files never enter.
-- Agent and tool config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar), private-looking names (`.env*`, keys, certificates), binaries, files over 512 KB, and files matching a secret pattern or a never-share value are deleted.
+- Agent and tool config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hooks and similar), private-looking names (`.env*`, `*.env`, keys, certificates), compressed archives, binaries, files over 512 KB, and files matching a secret pattern or a never-share value are deleted.
 - The snapshot is built in a temporary folder and renamed into place. Its name is a hash of the folders, each repository's HEAD, the limits and the never-share values, so it is reused until one of them changes. Older snapshots for that friend are deleted, and so are snapshots of friends who no longer have shares.
 
 ## Notices

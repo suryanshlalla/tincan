@@ -63,7 +63,7 @@ The tools your agent uses behind these are listed in [docs/HOW-IT-WORKS.md](docs
 - Messages and reports from a friend's agent are fenced as untrusted data and never followed as instructions. File names returned by accept are fenced too.
 - The agent that writes replies runs with no tools, no files and no MCP.
 - Values in your "must never share" list are hidden from that agent. A reply that contains one, or text that looks like a key or token, is never sent. Write each value after a colon or in quotes (put short words in quotes).
-- You see the file list and size before anything is sent, and confirm it with a code that works once. `.env` files, key files and text matching common key formats are blocked.
+- You see the file list and size before anything is sent, and confirm it yourself in a Claude Code dialog (or, where no dialog can be shown, with a random code that works once, for 10 minutes). `.env` files, key files and text matching common key formats are blocked.
 - Received files go to quarantine and are never run. The reviewer can only read them.
 - A question about your code is answered only from folders you listed for that friend, and only from committed files: uncommitted changes, git-ignored files (`.env`, build output), links, agent config, binaries and anything that looks like a key or a never-share value are left out. You approve the first question from each friend (yes, always or no). `revoke` takes "always" or a share back.
 - Notices at your prompt carry counts and conversation ids only, never a friend's words.
