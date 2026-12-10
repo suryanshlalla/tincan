@@ -1,6 +1,6 @@
 {
   "name": "tincan",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Your Claude Code talks to a friend's Claude Code, peer to peer. Ask, get a report, decide.",
   "author": { "name": "Suryansh Lalla" },
   "license": "SEE LICENSE IN LICENSE",
