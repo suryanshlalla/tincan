@@ -27,7 +27,7 @@ Just ask Claude Code, in any session.
 
 ## Install
 
-You need Claude Code and Node.js 20 or newer (`node -v` to check).
+You need Claude Code and Node.js 22 or newer (`node -v` to check).
 
 1. In Claude Code: `/plugin install tincan --marketplace suryanshlalla/tincan`
 2. Restart Claude Code, then run `/tincan:setup`. Pick the name your friends will see and write your brief.

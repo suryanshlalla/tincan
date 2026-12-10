@@ -3,7 +3,7 @@
 Tincan is a Claude Code plugin. You need:
 
 - Claude Code, signed in.
-- Node.js 20 or newer. Check with `node -v` in a terminal. To install it: `brew install node`, or the installer from nodejs.org. Without Node, Tincan's tools do not appear in Claude Code.
+- Node.js 22 or newer. Check with `node -v` in a terminal. To install it: `brew install node`, or the installer from nodejs.org. Without Node, Tincan's tools do not appear in Claude Code.
 - macOS or Linux. Notifications and start-at-login are macOS only.
 
 Your friend needs the same. Tincan works between two Claude Code users only.
