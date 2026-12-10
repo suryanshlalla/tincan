@@ -23,16 +23,17 @@ import {
 } from './lib/store.js'
 import { think, compileMemory, agentTurns, recoverAction, roomForMessage, readProfile, engineEnv, leaksSecret, neverShareValues } from './lib/brain.js'
 import { createTransfers } from './lib/transfer.js'
-import { review as runReview, formatAnswer } from './lib/worker.js'
+import * as worker from './lib/worker.js'
 import { envCard } from './lib/envcard.js'
-import { scanText } from './lib/scan.js'
+import * as scan from './lib/scan.js'
 import { sharesFor, buildSnapshot, pruneSnapshots, revokeFor, removeShare, removeTmp, expandHome } from './lib/share.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const PAIR_WINDOW_MS = 10 * 60 * 1000
 const MAX_LINE = 64 * 1024 // one protocol message
 const OUTBOX_TTL_MS = 14 * 24 * 3600 * 1000 // undelivered messages expire after 14 days
-const UNPAIRED_TIMEOUT_MS = 15 * 1000
+// Tests only: TINCAN_UNPAIRED_MS shortens the stranger timeout (it can never make it longer).
+const UNPAIRED_TIMEOUT_MS = Number(process.env.TINCAN_UNPAIRED_MS) > 0 && Number(process.env.TINCAN_UNPAIRED_MS) < 15000 ? Number(process.env.TINCAN_UNPAIRED_MS) : 15 * 1000
 const ID_RE = /^[a-f0-9]{12}$/
 
 lockDown()
@@ -86,12 +87,13 @@ const started = now()
 let stopping = false
 let claudeInfo = { checked: false, ok: false, version: '' } // is Claude Code installed? (checked below)
 let engineError = null // the last reason a reply could not be written, until one succeeds
+let sandboxInfo = null // { ok, reason } when the worker can tell whether its macOS sandbox works (see sandboxCheck)
 function writeStatus () {
   if (stopping) return
   try { writeStatusFile() } catch (e) { log('could not write status:', e.message) }
 }
 function writeStatusFile () {
-  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here, claude: claudeInfo, engineError, net: ready ? netState() : null })
+  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here, claude: claudeInfo, engineError, sandbox: sandboxInfo, net: ready ? netState() : null })
 }
 // Can this machine be reached? Cheap getters on the DHT node. Never the IP address or port.
 function netState () {
@@ -136,6 +138,11 @@ function changed () {
 let pairing = null // { code, topic, mac, until }
 const pairProof = (mac, from, to) => crypto.createHmac('sha256', mac).update(`pair|${from}|${to}`).digest('hex')
 const pairingActive = () => pairing && Date.now() < pairing.until
+
+// Constant-time compare of two secrets. Both are hashed first, so the lengths always match:
+// a wrong length or multibyte input is a plain "no", never an exception.
+const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest()
+const sameSecret = (a, b) => typeof a === 'string' && typeof b === 'string' && crypto.timingSafeEqual(sha(a), sha(b))
 
 // raw empty = make a new code. Returns the code (shown to the person who made it).
 function startPairing (raw, reqId = null) {
@@ -220,8 +227,9 @@ swarm.on('connection', (conn) => {
     writeStatus()
     changed()
   } else if (pairingActive()) {
-    // A stranger during pairing: they get only a proof bound to both addresses, and have 15 s to prove the same code.
-    send(conn, { t: 'pair', name: id.name, proof: pairProof(pairing.mac, myKey, peer) })
+    // A stranger during pairing: they get only a proof bound to both addresses (as "p1", without our
+    // name; see onPair), and have 15 s to prove the same code.
+    send(conn, { t: 'pair', p1: pairProof(pairing.mac, myKey, peer) })
     setTimeout(() => { if (!contactByKey(peer)) conn.destroy() }, UNPAIRED_TIMEOUT_MS)
   } else {
     conn.destroy()
@@ -298,10 +306,23 @@ function serial (key, fn) {
 
 function save (conv) { conv.updated = now(); saveConv(conv); changed() }
 
+// The one check for every text that goes to a friend: anything that looks like a key or token
+// (the same patterns as files) and anything from the brief's "must never share" list.
+// Returns what kind of thing it found (never the value), or null.
+function outgoingProblem (text, neverShare = neverShareValues()) {
+  if (typeof scan.checkOutgoing === 'function') return scan.checkOutgoing(text, neverShare)
+  return scan.scanText(text, { neverShare }) || (leaksSecret(text, neverShare) ? 'something from your never-share list' : null)
+}
+const WITHHELD = '(Tincan withheld this message because it looked like it contained something private.)'
+
 // extra.hold: "I'm checking with my human". The other side stores it without replying, so it
 // doesn't spend a turn or close the conversation while the human decides.
 // extra.kind: 'ask' opens a question about their code; 'answer' / 'no-answer' replies to one.
 function sendTurn (conv, text, end, extra = {}) {
+  // Callers check what they send and handle a hit themselves; this is the last line of defence
+  // (e.g. a fixed message that contains the owner's name, and the name is on the never-share list).
+  const problem = outgoingProblem(text)
+  if (problem) { log(`withheld a message that contained ${problem} [${conv.id}]`); event('blocked', { conv: conv.id }); text = WITHHELD }
   const msg = { t: 'msg', id: newId(), conv: conv.id, text, end: !!end, at: now(), ...extra }
   conv.turns.push({ from: 'me', text, at: msg.at, id: msg.id })
   if (end) conv.status = 'closed'
@@ -374,15 +395,12 @@ async function step (conv, mode) {
   let { message, done, report, askHuman } = r
   // A hard check, not just the prompt: never send anything from the "must never share" list,
   // or anything that looks like a key or token (the same patterns as files).
-  const leak = leaksSecret(message)
-  const hit = leak ? null : scanText(message)
-  if (leak || hit) {
-    log(`blocked a reply that contained ${leak ? 'something from "never share"' : hit} [${conv.id}]`)
+  const hit = outgoingProblem(message)
+  if (hit) {
+    log(`blocked a reply that contained ${hit} [${conv.id}]`)
     event('blocked', { conv: conv.id })
     conv.status = 'waiting'
-    conv.question = leak
-      ? `Your agent's reply contained something from your "must never share" list ("${leak.slice(0, 40)}"), so it was not sent. Tell it what to say instead, or end the conversation.`
-      : `Your agent's reply contained ${hit}, so it was not sent. Tell it what to say instead, or end the conversation.`
+    conv.question = `Your agent's reply contained ${hit}, so it was not sent. Tell it what to say instead, or end the conversation.`
     save(conv); notify(`Your agent needs you (${conv.peerName})`)
     return
   }
@@ -523,6 +541,9 @@ function startHandoff (req) {
   if (!c) throw new Error('no contact ' + req.peer)
   const kind = req.kind === 'review' ? 'review' : 'files'
   const note = String(req.note || '').trim().slice(0, 2000)
+  // The note goes to the friend as it is (the handoff tool checks it too).
+  const noteProblem = outgoingProblem(note)
+  if (noteProblem) throw new Error(`the note contains ${noteProblem}`)
   const convId = ID_RE.test(req.convId || '') ? req.convId : newId()
   const xfer = transfers.stage({ peer: c.key, conv: convId, kind, note, files: req.files, patch: req.patch })
   const st = transfers.status(xfer)
@@ -572,7 +593,8 @@ function onHandoff ({ peer, conv: convId, xfer, kind, note, dir, files }) {
     if (loadConv(convId)) return log(`ignored a handoff for an existing conversation [${convId}]`)
     const conv = { id: convId, peer, peerName: contact.name, role: 'responder', kind, objective: null, status: 'open', turns: [], attachments: [], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
     const total = files.reduce((n, f) => n + (f.size || 0), 0)
-    conv.attachments.push({ xfer, kind, dir, files: files.map(f => f.path), total })
+    // The note is kept with the files: it is what the reviewer gets, not whatever they said last.
+    conv.attachments.push({ xfer, kind, dir, files: files.map(f => f.path), total, note: clean(note).slice(0, 2000) })
     conv.turns.push({ from: 'them', text: `[${files.length} file(s), ${kb(total)}, for ${KIND_LABEL[kind] || kind}] ${clean(note).slice(0, 2000)}`, at: now(), id: newId() })
     event('handoff_in', { conv: conv.id, peer: peer.slice(0, 8), kind, files: files.length, bytes: total })
     log(`received ${files.length} file(s) from ${contact.name} for ${kind} [${conv.id}]`)
@@ -632,10 +654,13 @@ function formatFindings (r) {
 async function reviewHandoff (conv) {
   const att = conv.attachments?.at(-1)
   if (!att) return
+  // The handoff's own note (the worker fences it as the friend's words). Conversations saved before
+  // the note was kept with the files: the handoff turn, which is the friend's first message.
+  const note = att.note ?? conv.turns.find(t => t.from === 'them')?.text ?? ''
   thinking.add(conv.id); changed()
   let r
   try {
-    r = await runReview({ dir: att.dir, kind: conv.kind || 'files', note: conv.turns.findLast(t => t.from === 'them')?.text || '', files: att.files, env: await envCard() })
+    r = await worker.review({ dir: att.dir, kind: conv.kind || 'files', note, files: att.files, env: await envCard() })
   } catch (e) { r = { ok: false, error: e.message } } finally { thinking.delete(conv.id); changed() }
   conv = loadConv(conv.id) || conv
   if (!r.ok && r.retry === false) {
@@ -651,11 +676,14 @@ async function reviewHandoff (conv) {
     return
   }
   const text = formatFindings(r)
-  const leak = leaksSecret(text)
-  if (leak) { // the reviewer has no secrets, but check anyway
+  const hit = outgoingProblem(text) // the reviewer has no secrets, but the files may hold keys: check anyway
+  if (hit) {
+    log(`blocked review findings that contained ${hit} [${conv.id}]`)
+    event('blocked', { conv: conv.id })
     conv.status = 'waiting'; conv.pending = 'consent'
-    conv.question = `The review contained something from your "must never share" list, so it was not sent. Answer yes to try again, or no to decline.`
-    save(conv); return
+    conv.question = `The review contained ${hit}, so it was not sent. Answer yes to try again, or no to decline.`
+    save(conv); notify(`Your agent needs you (${conv.peerName})`)
+    return
   }
   sendTurn(conv, text, true)
   finish(loadConv(conv.id) || conv, `You reviewed ${conv.peerName}'s ${conv.kind === 'review' ? 'changes' : 'files'} and sent back:\n\n${text}`)
@@ -704,6 +732,8 @@ function startAsk (req) {
   if (!c) throw new Error('no contact ' + req.peer)
   const question = String(req.question || '').trim().slice(0, 2000)
   if (!question) throw new Error('empty question')
+  const problem = outgoingProblem(question) // the ask tool checks it too
+  if (problem) throw new Error(`the question contains ${problem}`)
   const convId = ID_RE.test(req.convId || '') && !loadConv(req.convId) ? req.convId : newId()
   const conv = { id: convId, peer: c.key, peerName: c.name, role: 'initiator', kind: 'ask', objective: question, status: 'open', turns: [{ from: 'human', text: question, at: now(), id: newId() }], created: now(), updated: now(), maxTurns: loadConfig().maxTurns }
   event('start', { conv: conv.id, peer: c.key.slice(0, 8), kind: 'ask' })
@@ -767,7 +797,7 @@ async function runAsk (convId) {
   let snap, r
   try {
     snap = await buildSnapshot(conv.peer, folders, { neverShare })
-    r = await runReview({ dir: snap.dir, kind: 'ask', note: q, files: snap.list, env: null })
+    r = await worker.review({ dir: snap.dir, kind: 'ask', note: q, files: snap.list, env: null })
   } catch (e) { r = { ok: false, error: e.message } } finally { thinking.delete(conv.id); changed() }
   conv = loadConv(conv.id) || conv
   if (conv.status !== 'open') return // ended while the worker ran
@@ -776,9 +806,9 @@ async function runAsk (convId) {
   if (!still) return finish(conv, `${conv.peerName} was removed while your agent was answering their question. Nothing was sent.`)
   if (!sharesFor(still.name).length) return noShares(conv)
   if (!r.ok) return cantAnswer(String(r.error || 'unknown error').slice(0, 300))
-  const text = formatAnswer(r)
+  const text = worker.formatAnswer(r)
   // The snapshot was scanned, but check what actually leaves too. Name the kind of hit, never the value.
-  const hit = scanText(text, { neverShare }) || (leaksSecret(text, neverShare) ? 'something from your never-share list' : null)
+  const hit = outgoingProblem(text, neverShare)
   if (hit) return cantAnswer(`the answer contained ${hit}, so it was not sent`)
   conv.share = { folders: snap.folders, files: snap.files, skipped: snap.skipped }
   sendTurn(conv, text, true, { kind: 'answer' })
@@ -808,9 +838,10 @@ function onBusy (peer, convId) {
   return serial(convId, async () => {
     const conv = loadConv(convId)
     if (!conv || conv.peer !== peer || conv.status === 'closed') return
-    // "busy" answers a message we sent. Never let it close a question waiting for the owner,
-    // or a conversation where we have said nothing since their last message.
-    if (conv.pending === 'consent' || conv.turns.findLast(t => t.from !== 'human')?.from !== 'me') return
+    // "busy" answers a message we sent. Never let it close a conversation waiting for the owner
+    // (consent, or our agent's ask_human question after a hold note), or one where we have said
+    // nothing since their last message.
+    if (conv.status === 'waiting' || conv.pending === 'consent' || conv.turns.findLast(t => t.from !== 'human')?.from !== 'me') return
     log(`${conv.peerName}'s Tincan is over its limit; closing [${conv.id}]`)
     finish(conv, conv.kind === 'ask'
       ? `${conv.peerName}'s Tincan didn't accept the question: it is over its limit for now (questions per day or messages per hour per friend). Try again later.`
@@ -835,14 +866,23 @@ function forget (key) {
   fs.rmSync(path.join(P.snapshots, key.slice(0, 16)), { recursive: true, force: true })
 }
 
+// Pairing on the wire. Each side first sends { t:'pair', p1: proof }: a proof without a name.
+// Once the other side's proof checks out (they know the code), we send { t:'pair', name, proof },
+// and save them when their own named message arrives. So nobody learns our name without the code.
+// Tincan 0.7.0 and older send the named message at once and ignore "p1"; they get our named
+// message after their proof checks out, so they still save us under our name.
+const namedTo = new WeakSet() // connections that have proven the code and been told our name
+
 function onPair (peer, conn, msg) {
-  if (!pairingActive() || typeof msg.proof !== 'string') return
-  const want = pairProof(pairing.mac, peer, myKey)
-  if (msg.proof.length !== want.length || !crypto.timingSafeEqual(Buffer.from(msg.proof), Buffer.from(want))) { log('pairing: wrong code from', peer.slice(0, 8)); return conn.destroy() }
+  if (!pairingActive()) return
+  const proof = typeof msg.proof === 'string' ? msg.proof : typeof msg.p1 === 'string' ? msg.p1 : null
+  if (proof === null) return
+  if (!sameSecret(proof, pairProof(pairing.mac, peer, myKey))) { log('pairing: wrong code from', peer.slice(0, 8)); return conn.destroy() }
+  // Also when we still have them as a contact: they may have removed us and need our proof again.
+  if (!namedTo.has(conn)) { namedTo.add(conn); send(conn, { t: 'pair', name: id.name, proof: pairProof(pairing.mac, myKey, peer) }) }
+  if (typeof msg.proof !== 'string') return // their name comes in their next message
   const contacts = loadContacts()
   const existing = contactByKey(peer)
-  // They may have removed us and paired again while we kept them: they still need our proof.
-  if (existing) send(conn, { t: 'pair', name: id.name, proof: pairProof(pairing.mac, myKey, peer) })
   let name = existing?.name || String(msg.name || 'friend').replace(/[^\w.-]/g, '').slice(0, 30) || 'friend'
   if (name.startsWith('__')) name = 'friend' // never a key like __proto__
   // Never overwrite someone you already have, and never a second "Bob" next to "bob".
@@ -933,22 +973,28 @@ async function processRequests () {
   for (const f of files) {
     const file = path.join(P.requests, f)
     const req = readJSON(file, null)
-    fs.rmSync(file, { force: true })
-    if (!req) continue
-    try {
-      if (req.type === 'pair') { const code = startPairing(req.code, typeof req.reqId === 'string' ? req.reqId : null); writeJSON(P.status + '.pair', { code, until: pairing.until, reqId: pairing.reqId }) }
-      else if (req.type === 'remove') { forget(removeContact(req.name)); removeShare(req.name); changed() }
-      else if (req.type === 'rename') { renameContact(req.name, req.to); changed() }
-      else if (req.type === 'add') { unban(req.key); swarm.joinPeer(b4a.from(req.key, 'hex')); changed() } else if (req.type === 'talk') startTalk(req.peer, req.objective, req.maxTurns, req.convId)
-      else if (req.type === 'handoff') startHandoff(req)
-      else if (req.type === 'ask') startAsk(req)
-      else if (req.type === 'revoke') { revoke(req); changed() }
-      else if (req.type === 'answer') answer(req.conv, req.text)
-      else if (req.type === 'end') endConv(req.conv)
-    } catch (e) {
-      log('request failed:', req.type, e.message)
-      startFailed(req, e)
-    }
+    // Deleted only once handled: until its conversation is saved, `show` sees the request as queued,
+    // and a crash in between leaves it to run at the next start.
+    try { if (req) runRequest(req) } finally { fs.rmSync(file, { force: true }) }
+  }
+}
+
+function runRequest (req) {
+  // Its conversation exists already: it ran before a crash, but the file was never deleted.
+  if (['talk', 'handoff', 'ask'].includes(req.type) && ID_RE.test(req.convId || '') && loadConv(req.convId)) return log(`skipped a request that already ran [${req.convId}]`)
+  try {
+    if (req.type === 'pair') { const code = startPairing(req.code, typeof req.reqId === 'string' ? req.reqId : null); writeJSON(P.status + '.pair', { code, until: pairing.until, reqId: pairing.reqId }) }
+    else if (req.type === 'remove') { forget(removeContact(req.name)); removeShare(req.name); changed() }
+    else if (req.type === 'rename') { renameContact(req.name, req.to); changed() }
+    else if (req.type === 'add') { unban(req.key); swarm.joinPeer(b4a.from(req.key, 'hex')); changed() } else if (req.type === 'talk') startTalk(req.peer, req.objective, req.maxTurns, req.convId)
+    else if (req.type === 'handoff') startHandoff(req)
+    else if (req.type === 'ask') startAsk(req)
+    else if (req.type === 'revoke') { revoke(req); changed() }
+    else if (req.type === 'answer') answer(req.conv, req.text)
+    else if (req.type === 'end') endConv(req.conv)
+  } catch (e) {
+    log('request failed:', req.type, e.message)
+    startFailed(req, e)
   }
 }
 
@@ -983,19 +1029,33 @@ const MCP_ARGS = ['mcp', 'add', '--scope', 'user', 'tincan', ...(process.env.TIN
 
 function state () {
   const contacts = Object.entries(loadContacts()).map(([name, c]) => ({ name, key: c.key, online: live.has(c.key), rules: c.rules || '', memory: readMemory(c.key), memoryPrev: readPrevMemory(c.key), memoryUpdated: c.memoryUpdated || null, safety: c.safety || safetyCode(myKey, c.key) }))
-  return { me: { name: id.name, address: myKey, setup: !!id.setup }, claude: claudeInfo, contacts, convs: listConvs(), thinking: [...thinking], pairing: pairingActive() ? { until: pairing.until, code: pairing.code } : null, brief: readProfile() }
+  return { me: { name: id.name, address: myKey, setup: !!id.setup }, claude: claudeInfo, contacts, convs: listConvs(), thinking: [...thinking], pairing: pairingActive() ? { until: pairing.until, code: pairing.code } : null, brief: readProfile(), sandbox: sandboxInfo }
+}
+
+// Can the worker box itself in on this Mac? If not, it refuses to review or answer, and the owner
+// should see why. Only when worker.js can tell (sandboxState); checked at start and every 15 minutes.
+async function sandboxCheck () {
+  if (typeof worker.sandboxState !== 'function') return
+  let st
+  try { st = await worker.sandboxState() } catch (e) { st = { ok: false, reason: e.message } }
+  const next = st && typeof st === 'object' ? { ok: st.ok !== false, reason: st.reason ? String(st.reason).slice(0, 300) : null } : null
+  if (JSON.stringify(next) === JSON.stringify(sandboxInfo)) return
+  sandboxInfo = next
+  if (next && !next.ok) log(`reviews and questions about your code are off: ${next.reason || 'the sandbox does not work here'}`)
+  writeStatus(); changed()
 }
 
 function body (req) {
   return new Promise((resolve, reject) => {
-    let s = ''
-    req.on('data', d => { s += d; if (s.length > 1e6) { reject(new Error('too big')); req.destroy() } })
-    req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}) } catch (e) { reject(e) } })
+    // Bytes first, decoded once at the end: a character split across two chunks stays whole.
+    const chunks = []; let size = 0
+    req.on('data', d => { size += d.length; if (size > 1e6) { reject(new Error('too big')); req.destroy() } else chunks.push(d) })
+    req.on('end', () => { try { const s = Buffer.concat(chunks).toString('utf8'); resolve(s ? JSON.parse(s) : {}) } catch (e) { reject(e) } })
   })
 }
 
 const SEC = { 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
-const tokenOk = (t) => typeof t === 'string' && t.length === TOKEN.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN))
+const tokenOk = (t) => sameSecret(t, TOKEN)
 
 async function handleHttp (req, res) {
   const json = (code, obj) => { res.writeHead(code, { ...SEC, 'content-type': 'application/json' }); res.end(JSON.stringify(obj)) }
@@ -1076,11 +1136,12 @@ expireOutbox()
 closeIdle()
 removeTmp() // half-built snapshots from a run that stopped
 cleanupLocal()
+sandboxCheck().catch(e => log('sandbox check failed:', e.message))
 // Timers never throw: a full disk or a bug in one round must not stop the daemon.
 const every = (ms, fn) => setInterval(() => { try { fn() } catch (e) { log('timer failed:', e.message) } }, ms)
 every(1000, () => processRequests().catch(e => log('requests failed:', e.message)))
 every(30000, () => { expireOutbox(); for (const p of live.keys()) { flush(p); if (peerCaps.get(p)?.includes('xfer')) transfers.pump(p) } })
-every(15 * 60e3, () => { try { transfers.cleanup() } catch (e) { log('cleanup failed:', e.message) } closeIdle(); cleanupLocal(); rotate(P.events) }) // also frees quota held by stalled transfers
+every(15 * 60e3, () => { try { transfers.cleanup() } catch (e) { log('cleanup failed:', e.message) } closeIdle(); cleanupLocal(); rotate(P.events); sandboxCheck().catch(e => log('sandbox check failed:', e.message)) }) // also frees quota held by stalled transfers
 processRequests().catch(e => log('requests failed:', e.message))
 
 // If the plugin was uninstalled (or updated and the old copy removed), stop.

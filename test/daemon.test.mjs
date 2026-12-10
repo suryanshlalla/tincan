@@ -10,6 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import Hyperswarm from 'hyperswarm'
 import hcrypto from 'hypercore-crypto'
@@ -28,8 +29,8 @@ const hex = (kp) => ({ publicKey: b4a.toString(kp.publicKey, 'hex'), secretKey: 
 const readJSON = (f, d = null) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return d } }
 
 // The engine: reads the prompt, waits <home>/engine-ms milliseconds (it runs in <home>/sandbox with a
-// trimmed environment), prints a fixed reply. No model, no network.
-const ENGINE = [process.execPath, '-e', "const ms=Number(require('fs').readFileSync('../engine-ms','utf8'));process.stdin.resume();process.stdin.on('end',()=>setTimeout(()=>process.stdout.write(JSON.stringify({message:'fake reply',ask_human:'',done:false,report:'fake report'})),ms))"]
+// trimmed environment), prints <home>/engine-reply if there is one, else a fixed reply. No model, no network.
+const ENGINE = [process.execPath, '-e', "const fs=require('fs');const ms=Number(fs.readFileSync('../engine-ms','utf8'));let r;try{r=fs.readFileSync('../engine-reply','utf8')}catch{r=JSON.stringify({message:'fake reply',ask_human:'',done:false,report:'fake report'})}process.stdin.resume();process.stdin.on('end',()=>setTimeout(()=>process.stdout.write(r),ms))"]
 
 let testnet
 const daemons = []
@@ -44,12 +45,13 @@ after(async () => {
 
 let portBase = 21000 + Math.floor(Math.random() * 15000)
 // A home with an identity, contacts { name: key }, and conversations / outbox files.
-function makeHome ({ contacts = {}, convs = [], outbox = {}, engineMs = 0, shares = null } = {}) {
+function makeHome ({ name = 'dee', contacts = {}, convs = [], outbox = {}, engineMs = 0, shares = null, config = {}, brief = null } = {}) {
   const home = fs.mkdtempSync(path.join(scratch, 'home-'))
   const kp = hex(hcrypto.keyPair())
   const port = portBase++
-  fs.writeFileSync(path.join(home, 'identity.json'), JSON.stringify({ name: 'dee', setup: true, ...kp, created: iso() }))
-  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ uiPort: port, notify: false, engine: ENGINE }))
+  fs.writeFileSync(path.join(home, 'identity.json'), JSON.stringify({ name, setup: true, ...kp, created: iso() }))
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ uiPort: port, notify: false, engine: ENGINE, ...config }))
+  if (brief != null) fs.writeFileSync(path.join(home, 'profile.md'), brief)
   fs.writeFileSync(path.join(home, 'engine-ms'), String(engineMs))
   fs.writeFileSync(path.join(home, 'contacts.json'), JSON.stringify(Object.fromEntries(Object.entries(contacts).map(([n, c]) => [n, typeof c === 'string' ? { key: c, added: iso() } : c]))))
   for (const d of ['convs', 'outbox']) fs.mkdirSync(path.join(home, d), { recursive: true })
@@ -59,9 +61,9 @@ function makeHome ({ contacts = {}, convs = [], outbox = {}, engineMs = 0, share
   return { home, key: kp.publicKey, port }
 }
 
-async function startDaemon (h) {
+async function startDaemon (h, env = {}) {
   const child = spawn(process.execPath, [path.join(ROOT, 'daemon.js')], {
-    env: { ...process.env, TINCAN_HOME: h.home, TINCAN_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(',') },
+    env: { ...process.env, TINCAN_HOME: h.home, TINCAN_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','), ...env },
     stdio: 'ignore'
   })
   const d = {
@@ -71,6 +73,7 @@ async function startDaemon (h) {
     conv: (id) => readJSON(path.join(h.home, 'convs', id + '.json')),
     contacts: () => readJSON(path.join(h.home, 'contacts.json'), {}),
     request: (req) => fs.writeFileSync(path.join(h.home, 'requests', `${Date.now()}-${newId()}.json`), JSON.stringify(req)),
+    requestsLeft: () => fs.readdirSync(path.join(h.home, 'requests')).length,
     // Open a pairing window with this code; resolves once the daemon has it open.
     pair: async (code) => {
       const reqId = newId()
@@ -99,18 +102,24 @@ async function friend (daemonKey, kp = hcrypto.keyPair()) {
   const swarm = new Hyperswarm({ keyPair: kp, bootstrap: testnet.bootstrap })
   swarms.push(swarm)
   const got = []
+  const state = { closedAt: 0 }
   let conn = null
   swarm.on('connection', (c) => {
     conn = c
     let buf = ''
+    const dec = new StringDecoder('utf8') // a character split across two packets stays whole
     c.on('error', () => {})
-    c.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) !== -1) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { got.push(JSON.parse(l)) } catch {} } })
+    c.on('close', () => { if (!state.closedAt) state.closedAt = Date.now() })
+    c.on('data', (d) => { buf += dec.write(d); let i; while ((i = buf.indexOf('\n')) !== -1) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { got.push(JSON.parse(l)) } catch {} } })
   })
   swarm.joinPeer(b4a.from(daemonKey, 'hex'))
   await until(() => conn, 20000, 'connection')
+  const connectedAt = Date.now()
   return {
     key: b4a.toString(kp.publicKey, 'hex'),
     got,
+    connectedAt,
+    closedAt: () => state.closedAt, // when the first connection closed (0 while open)
     send: (obj) => conn.write(JSON.stringify(obj) + '\n'),
     waitFor: (pred, ms, what) => until(() => got.find(pred), ms, what),
     close: () => swarm.destroy()
@@ -177,11 +186,14 @@ test('busy never closes a question waiting for consent; flooding a conversation 
   const kp = hcrypto.keyPair()
   const peer = b4a.toString(kp.publicKey, 'hex')
   const waiting = { id: 'dddddddddd01', peer, peerName: 'ben', role: 'responder', kind: 'files', objective: null, status: 'waiting', pending: 'consent', question: 'Let your agent look? Answer yes, always (for ben), or no.', created: iso(), updated: iso(), maxTurns: 12, attachments: [], turns: [{ from: 'them', text: '[1 file(s)]', at: iso(), id: 'eeeeeeeeee01' }] }
-  const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [waiting], engineMs: 3000 }))
+  // Our agent asked the owner (ask_human) and sent a hold note; their side refused the note.
+  const askingOwner = { id: 'dddddddddd04', peer, peerName: 'ben', role: 'initiator', objective: 'x', status: 'waiting', question: 'Agree to Thursday?', created: iso(), updated: iso(), maxTurns: 12, turns: [{ from: 'human', text: 'x', at: iso(), id: 'eeeeeeeeee02' }, { from: 'them', text: 'Thursday?', at: iso(), id: 'eeeeeeeeee03' }, { from: 'me', text: 'Let me check with dee.', at: iso(), id: 'eeeeeeeeee04' }] }
+  const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [waiting, askingOwner], engineMs: 3000 }))
   const f = await friend(d.key, kp)
   await f.waitFor(m => m.t === 'hello', 20000, 'hello')
 
   f.send({ t: 'busy', conv: waiting.id })
+  f.send({ t: 'busy', conv: askingOwner.id })
   // Holds on a fresh conversation: stored without a reply, at most 5 in a row.
   const chat = 'dddddddddd02'
   const holds = Array.from({ length: 8 }, (_, i) => msg(chat, 'checking ' + i, { hold: true }))
@@ -190,6 +202,8 @@ test('busy never closes a question waiting for consent; flooding a conversation 
   assert.equal(d.conv(chat).turns.filter(t => t.from === 'them').length, 5)
   assert.equal(d.conv(waiting.id).status, 'waiting', 'busy did not close a question waiting for the owner')
   assert.equal(d.conv(waiting.id).pending, 'consent')
+  assert.equal(d.conv(askingOwner.id).status, 'waiting', 'busy did not close a chat waiting for the owner\'s answer')
+  assert.equal(d.conv(askingOwner.id).question, 'Agree to Thursday?')
 
   // One real message starts a slow reply (3 s) that holds the conversation's queue; a flood behind
   // it is capped at 20 waiting messages per friend: the rest is neither saved nor acked.
@@ -271,7 +285,15 @@ test('a friend refused once (e.g. removed) can pair again without a restart (tes
 test('a request the daemon cannot start leaves a closed conversation saying why; answers are not logged (Fable #10, #21, tester T3)', async () => {
   const peer = hex(hcrypto.keyPair()).publicKey
   const waiting = { id: 'ffffffffff03', peer, peerName: 'ben', role: 'initiator', objective: 'x', status: 'waiting', question: 'Thursday?', created: iso(), updated: iso(), maxTurns: 12, turns: [{ from: 'human', text: 'x', at: iso(), id: 'ffffffffff04' }, { from: 'me', text: 'hi', at: iso(), id: 'ffffffffff05' }, { from: 'them', text: 'Thursday?', at: iso(), id: 'ffffffffff06' }] }
-  const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [waiting] }))
+  // A request that ran, but the daemon stopped before deleting its file: it must not run twice.
+  const ran = { id: 'ffffffffff07', peer, peerName: 'ben', role: 'initiator', objective: 'first run', status: 'closed', report: 'kept', created: iso(), updated: iso(), maxTurns: 12, turns: [{ from: 'human', text: 'first run', at: iso(), id: 'ffffffffff08' }] }
+  const h = makeHome({ contacts: { ben: peer }, convs: [waiting, ran] })
+  fs.mkdirSync(path.join(h.home, 'requests'), { recursive: true })
+  fs.writeFileSync(path.join(h.home, 'requests', '1-replay.json'), JSON.stringify({ type: 'talk', peer: 'ben', objective: 'second run', convId: ran.id }))
+  const d = await startDaemon(h)
+  await until(() => d.requestsLeft() === 0, 5000, 'the replayed request handled')
+  assert.equal(d.conv(ran.id).objective, 'first run')
+  assert.equal(d.conv(ran.id).report, 'kept')
   d.request({ type: 'answer', conv: waiting.id, text: 'yes, PRIVATE-ANSWER-WORDS' })
   await until(() => d.conv(waiting.id)?.turns.some(t => t.from === 'me' && t.text === 'fake reply'), 10000, 'the reply after the answer')
   const events = fs.readFileSync(path.join(d.home, 'events.jsonl'), 'utf8')
@@ -328,5 +350,221 @@ test('questions: asked in full and fenced; no notes from a question; a removed f
   await sleep(1500)
   const notes = fs.readdirSync(path.join(d.home, 'memory'))
   assert.deepEqual(notes, [], 'no notes written for a question')
+  await d.stop()
+})
+
+// One request to the app. body: Buffers written one at a time, so a test can split a character.
+function httpReq (port, { method = 'GET', path: p = '/', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: p, headers: { host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', reject)
+    ;(async () => { for (const b of body || []) { req.write(b); await sleep(30) } req.end() })()
+  })
+}
+
+test('the app: other hosts get 403, every API call needs the key, a multibyte key is a plain 401, headers are set', async () => {
+  const d = await startDaemon(makeHome())
+  const token = fs.readFileSync(path.join(d.home, 'ui-token'), 'utf8').trim()
+  // DNS rebinding or another site: the Host header is not ours.
+  for (const host of ['evil.example', `127.0.0.1:${d.port + 1}`, `localhost.evil.example:${d.port}`]) {
+    assert.equal((await httpReq(d.port, { headers: { host } })).status, 403, host)
+    assert.equal((await httpReq(d.port, { path: '/api/state', headers: { host, 'x-tincan': token } })).status, 403, host)
+  }
+  // The page: a strict content security policy and the other security headers.
+  const page = await httpReq(d.port)
+  assert.equal(page.status, 200)
+  const csp = page.headers['content-security-policy']
+  for (const part of ["default-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'"]) assert.ok(csp.includes(part), part)
+  assert.equal(page.headers['x-frame-options'], 'DENY')
+  assert.equal(page.headers['x-content-type-options'], 'nosniff')
+  assert.equal(page.headers['referrer-policy'], 'no-referrer')
+  assert.equal(page.headers['cache-control'], 'no-store')
+  assert.ok(!page.text.includes(token), 'the key is never in the page')
+  // No key, a wrong key, or a key with multibyte characters: 401, and nothing changes.
+  const posts = ['/api/talk', '/api/answer', '/api/end', '/api/pair', '/api/pair/cancel', '/api/brief', '/api/me', '/api/claude/connect', '/api/contact', '/api/contact/remove', '/api/nope']
+  const bad = [{}, { 'x-tincan': 'x'.repeat(48) }, { 'x-tincan': 'é'.repeat(48) }, { 'x-tincan': token + 'é' }, { 'x-tincan': token.slice(1) }]
+  for (const p of posts) {
+    for (const headers of bad) {
+      const r = await httpReq(d.port, { method: 'POST', path: p, headers: { 'content-type': 'application/json', ...headers }, body: [Buffer.from(JSON.stringify({ text: 'PWNED', name: 'PWNED' }))] })
+      assert.equal(r.status, 401, `${p} ${JSON.stringify(headers)}`)
+      assert.equal(r.headers['x-content-type-options'], 'nosniff')
+    }
+  }
+  assert.equal((await httpReq(d.port, { path: '/api/state', headers: { 'x-tincan': 'é'.repeat(48) } })).status, 401)
+  assert.equal((await httpReq(d.port, { path: '/api/events?token=' + encodeURIComponent('€'.repeat(48)) })).status, 401)
+  assert.equal((await httpReq(d.port, { path: '/api/events?token=' + encodeURIComponent('é'.repeat(48)) })).status, 401)
+  assert.ok(!fs.existsSync(path.join(d.home, 'profile.md')) || !fs.readFileSync(path.join(d.home, 'profile.md'), 'utf8').includes('PWNED'))
+  // With the key: a character split across two packets arrives whole.
+  const text = 'Brief: café €5, 日本 ' + '😀'.repeat(3)
+  const raw = Buffer.from(JSON.stringify({ text }))
+  const cut = raw.indexOf(Buffer.from('€')) + 1
+  const saved = await httpReq(d.port, { method: 'POST', path: '/api/brief', headers: { 'x-tincan': token, 'content-type': 'application/json' }, body: [raw.subarray(0, cut), raw.subarray(cut)] })
+  assert.equal(saved.status, 200)
+  const st = JSON.parse((await httpReq(d.port, { path: '/api/state', headers: { 'x-tincan': token } })).text)
+  assert.equal(st.brief, text)
+  assert.equal(st.me.name, 'dee')
+  assert.ok(d.alive())
+  await d.stop()
+})
+
+test('pairing: strangers are refused outside a window, learn no name before proving the code, and time out', async () => {
+  // Tests only: the stranger timeout is 4 s instead of 15 s.
+  const d = await startDaemon(makeHome(), { TINCAN_UNPAIRED_MS: '4000' })
+  // No pairing window: the firewall refuses an unknown key, so no connection ever opens.
+  const outsider = new Hyperswarm({ keyPair: hcrypto.keyPair(), bootstrap: testnet.bootstrap })
+  swarms.push(outsider)
+  let connected = false
+  outsider.on('connection', (c) => { connected = true; c.on('error', () => {}) })
+  outsider.joinPeer(b4a.from(d.key, 'hex'))
+  await sleep(3000)
+  assert.equal(connected, false, 'the firewall let a stranger in')
+  await outsider.destroy()
+
+  const code = 'K7QF2M9XRT4PWZ8C'
+  const { mac } = pairKeys(code)
+  const proof = (from, to) => crypto.createHmac('sha256', mac).update(`pair|${from}|${to}`).digest('hex')
+  await d.pair(code)
+
+  // A stranger who never proves the code: only a proof, no name; dropped after the timeout.
+  const silent = await friend(d.key)
+  const first = await silent.waitFor(m => m.t === 'pair', 10000, 'a pairing proof')
+  assert.equal(first.name, undefined, 'no name before they prove the code')
+  assert.equal(first.p1, proof(d.key, silent.key))
+  assert.ok(!JSON.stringify(silent.got).includes('dee'))
+  await until(() => silent.closedAt(), 10000, 'the stranger dropped')
+  assert.ok(silent.closedAt() - silent.connectedAt > 2500, 'not before the timeout')
+  await silent.close()
+
+  // A wrong proof with multibyte characters (same length as a real one): dropped at once, no crash.
+  const wrong = await friend(d.key)
+  await wrong.waitFor(m => m.t === 'pair', 10000, 'a pairing proof')
+  wrong.send({ t: 'pair', name: 'mal', proof: 'é'.repeat(64) })
+  await until(() => wrong.closedAt(), 2500, 'the wrong proof dropped at once')
+  assert.ok(!JSON.stringify(wrong.got).includes('dee'))
+  await wrong.close()
+  assert.ok(d.alive())
+  assert.deepEqual(d.contacts(), {})
+
+  // The right proof without a name ("p1"): our name and proof come back; their named message saves them.
+  const sam = await friend(d.key)
+  sam.send({ t: 'pair', p1: proof(sam.key, d.key) })
+  const named = await sam.waitFor(m => m.t === 'pair' && m.name, 3000, 'our name after their proof')
+  assert.equal(named.name, 'dee')
+  assert.equal(named.proof, proof(d.key, sam.key))
+  assert.deepEqual(d.contacts(), {}, 'saved only once their name arrives')
+  sam.send({ t: 'pair', name: 'sam', proof: proof(sam.key, d.key) })
+  await until(() => d.contacts().sam?.key === sam.key, 5000, 'sam saved')
+  await sam.waitFor(m => m.t === 'hello', 5000, 'hello')
+  await d.stop()
+})
+
+test('pairing: two daemons with the same code save each other under their names', async () => {
+  const a = await startDaemon(makeHome({ name: 'ann' }))
+  const b = await startDaemon(makeHome({ name: 'bo' }))
+  const code = 'M9XR4PWZK7QF2T8C'
+  await a.pair(code)
+  await b.pair(code)
+  await until(() => a.contacts().bo && b.contacts().ann, 30000, 'both paired')
+  assert.equal(a.contacts().bo.key, b.key)
+  assert.equal(b.contacts().ann.key, a.key)
+  assert.equal(a.contacts().bo.safety, b.contacts().ann.safety)
+  assert.equal(Object.keys(a.contacts()).length, 1)
+  assert.equal(Object.keys(b.contacts()).length, 1)
+  await a.stop(); await b.stop()
+})
+
+test('per-friend limits: new conversations, questions and messages over the limit get "busy" and are not saved', async () => {
+  const kp = hcrypto.keyPair()
+  const peer = b4a.toString(kp.publicKey, 'hex')
+  const d = await startDaemon(makeHome({ contacts: { ben: peer }, config: { newConvsPerDay: 2, asksPerDay: 1, msgsPerHour: 6 } }))
+  const f = await friend(d.key, kp)
+  await f.waitFor(m => m.t === 'hello', 20000, 'hello')
+  const busy = (conv) => f.got.some(m => m.t === 'busy' && m.conv === conv)
+  const sendAcked = async (m) => { f.send(m); await f.waitFor(x => x.t === 'ack' && x.id === m.id, 5000, 'ack ' + m.text) }
+  // Holds: stored without a reply, so no engine runs. Two new conversations a day, the third is refused.
+  await sendAcked(msg('99000000000a', 'one', { hold: true }))
+  await sendAcked(msg('99000000000b', 'two', { hold: true }))
+  await sendAcked(msg('99000000000c', 'three', { hold: true }))
+  assert.ok(!busy('99000000000a') && !busy('99000000000b'))
+  assert.ok(busy('99000000000c'))
+  assert.equal(d.conv('99000000000c'), null, 'not saved')
+  // Questions have their own daily limit: one, then busy. (No shared folders: a polite no.)
+  await sendAcked(msg('99000000000d', 'what port?', { kind: 'ask' }))
+  await sendAcked(msg('99000000000e', 'and this?', { kind: 'ask' }))
+  assert.equal(d.conv('99000000000d').kind, 'ask')
+  assert.ok(busy('99000000000e'))
+  assert.equal(d.conv('99000000000e'), null)
+  // Six messages an hour in all (a, b and d so far): three more on "a", then busy.
+  for (const t of ['4', '5', '6']) await sendAcked(msg('99000000000a', t, { hold: true }))
+  assert.ok(!busy('99000000000a'))
+  await sendAcked(msg('99000000000a', '7', { hold: true }))
+  assert.ok(busy('99000000000a'))
+  assert.equal(d.conv('99000000000a').turns.filter(t => t.from === 'them').length, 4)
+  await d.stop()
+})
+
+test('consent: only a plain yes, always or no counts', async () => {
+  const peer = hex(hcrypto.keyPair()).publicKey
+  // Files that arrived for a check; their folder is gone, so an approved review fails at once (no model run).
+  const handoff = (id) => ({ id, peer, peerName: 'ben', role: 'responder', kind: 'files', objective: null, status: 'waiting', pending: 'consent', question: 'Let your agent look at them? Answer yes, always (for ben), or no.', created: iso(), updated: iso(), maxTurns: 12, attachments: [{ xfer: 'bbbbbbbbbb' + id.slice(-2), dir: path.join(scratch, 'gone'), files: ['a.js'], total: 10, note: 'check' }], turns: [{ from: 'them', text: '[1 file(s)] check', at: iso(), id: 'c0000000' + id.slice(-4) }] })
+  const d = await startDaemon(makeHome({ contacts: { ben: peer }, convs: [handoff('a0000000c001'), handoff('a0000000c002'), handoff('a0000000c003')] }))
+  const answer = async (conv, text) => { d.request({ type: 'answer', conv, text }); await until(() => d.requestsLeft() === 0, 5000, 'request handled'); await sleep(300) }
+  for (const text of ['yes please?', 'sure', 'ok', 'yes, but only a.js', 'y', 'yes yes']) {
+    await answer('a0000000c001', text)
+    const c = d.conv('a0000000c001')
+    assert.equal(c.status, 'waiting', text)
+    assert.equal(c.pending, 'consent', text)
+    assert.match(c.question, /^Please answer only yes, always or no\. Let your agent/, text)
+    assert.ok(!c.consented, text)
+    assert.ok(!c.turns.some(t => t.from === 'human'), text)
+  }
+  await answer('a0000000c001', '  Yes. ')
+  const yes = await until(() => d.conv('a0000000c001')?.consented && d.conv('a0000000c001'), 5000, 'yes accepted')
+  assert.ok(yes.turns.some(t => t.from === 'human' && t.text === 'Yes.'))
+  assert.ok(!d.contacts().ben.allow, '"yes" is for this time only')
+
+  await answer('a0000000c002', 'always!')
+  await until(() => d.contacts().ben.allow?.files === true, 5000, '"always" saved for this kind')
+  assert.ok(d.conv('a0000000c002').consented)
+
+  await answer('a0000000c003', 'no thanks')
+  assert.equal(d.conv('a0000000c003').status, 'waiting')
+  await answer('a0000000c003', 'NO')
+  const no = await until(() => d.conv('a0000000c003')?.status === 'closed' && d.conv('a0000000c003'), 5000, 'declined')
+  assert.match(no.report, /declined/)
+  assert.ok(!no.consented)
+  await d.stop()
+})
+
+test('outgoing check: a reply with a key or a never-share value is held back, and the owner is asked', async () => {
+  const kp = hcrypto.keyPair()
+  const peer = b4a.toString(kp.publicKey, 'hex')
+  const brief = '# Brief\n## My agent must never share\n- code word: ORANGE-WALRUS-77\n'
+  const h = makeHome({ contacts: { ben: peer }, brief })
+  const reply = (message) => fs.writeFileSync(path.join(h.home, 'engine-reply'), JSON.stringify({ message, ask_human: '', done: false, report: '' }))
+  const awsKey = 'AKIA' + 'Q7'.repeat(8) // built here so the repo holds no key-shaped string
+  reply(`Sure, use ${awsKey} for the bucket.`)
+  const d = await startDaemon(h)
+  const f = await friend(d.key, kp)
+  await f.waitFor(m => m.t === 'hello', 20000, 'hello')
+  const conv = '99000000001a'
+  f.send(msg(conv, 'which key?'))
+  const held = await until(() => d.conv(conv)?.status === 'waiting' && d.conv(conv), 10000, 'held back')
+  assert.match(held.question, /AWS access key id, so it was not sent/)
+  assert.ok(!held.question.includes(awsKey))
+  reply('The code word is orange-walrus-77, keep it safe.')
+  d.request({ type: 'answer', conv, text: 'try again' })
+  await until(() => d.conv(conv)?.status === 'waiting' && d.conv(conv).turns.some(t => t.from === 'human'), 10000, 'held back again')
+  const again = d.conv(conv)
+  assert.match(again.question, /never share/)
+  assert.ok(!again.question.toLowerCase().includes('orange-walrus'))
+  assert.ok(!again.turns.some(t => t.from === 'me'), 'nothing was sent')
+  await sleep(500)
+  assert.ok(!f.got.some(m => m.t === 'msg' && m.conv === conv), 'the friend got nothing')
+  assert.ok(!fs.readFileSync(path.join(d.home, 'tincan.log'), 'utf8').includes(awsKey), 'the key is not logged')
   await d.stop()
 })

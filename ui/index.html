@@ -73,6 +73,7 @@ textarea, input { font: inherit; color: var(--text); }
 .plain:hover { background: var(--hover); }
 .plain.danger { color: var(--danger); }
 .banner { padding: 9px 16px; background: var(--warn-bg); color: var(--warn); border-bottom: 1px solid var(--warn-line); font-size: 12px; }
+.notice { position: fixed; top: 0; left: 0; right: 0; z-index: 10; text-align: center; }
 .thread { flex: 1; overflow-y: auto; padding: 8px 20px 12px; display: flex; flex-direction: column; gap: 2px; }
 .divider { align-self: center; text-align: center; color: var(--faint); font-size: 11px; margin: 20px 0 6px; max-width: 80%; }
 .divider b { color: var(--muted); font-weight: 600; }
@@ -138,6 +139,7 @@ dialog::backdrop { background: rgba(0,0,0,.25); }
 </style>
 </head>
 <body>
+<div class="banner notice" id="notice" role="alert" hidden></div>
 <div class="app">
   <aside class="side">
     <div class="side-head"><div class="wordmark">Tincan</div>
@@ -181,10 +183,24 @@ function h (tag, attrs, ...kids) {
 }
 const svg = (d, size = 14) => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('width', size); s.setAttribute('height', size); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.4'); s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round'); const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', d); s.append(p); return s }
 
+// One line across the top for problems that are not about a single button: the app's key no
+// longer works, or Tincan stopped. Empty text hides it.
+function showNotice (text) {
+  const n = document.getElementById('notice')
+  n.textContent = text || ''; n.hidden = !text
+}
+// Tincan makes a new key each time it starts, so a window opened before a restart is locked out.
+const KEY_GONE = 'Tincan restarted, so this window can no longer reach it. Close this window and open the app again (/tincan:open in Claude Code, or "tincan app" in Terminal).'
+let keyGone = false
+
 async function api (path, body) {
-  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'x-tincan': TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+  let r
+  try {
+    r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'x-tincan': TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+  } catch { throw new Error('Tincan is not running. Open the app again (/tincan:open in Claude Code, or "tincan app" in Terminal).') }
   const j = await r.json().catch(() => ({}))
-  if (!r.ok) throw new Error(j.error || r.statusText)
+  if (r.status === 401) { keyGone = true; showNotice(KEY_GONE); throw new Error(KEY_GONE) }
+  if (!r.ok) throw new Error(j.error || r.statusText || 'Something went wrong.')
   return j
 }
 
@@ -211,7 +227,8 @@ function renderSide () {
     const lt = lastTurn(c)
     const waiting = convsOf(c).some(v => v.status === 'waiting')
     const typing = convsOf(c).some(v => S.thinking.includes(v.id))
-    const prev = typing ? 'Your agent is writing…' : lt ? (lt.t.from === 'them' ? '' : lt.t.from === 'human' ? 'You: ' : 'Your agent: ') + lt.t.text : 'No conversations yet'
+    // A conversation that could not start has no turns, only its report.
+    const prev = typing ? 'Your agent is writing…' : !lt ? 'No conversations yet' : !lt.t ? (lt.v.report || '') : (lt.t.from === 'them' ? '' : lt.t.from === 'human' ? 'You: ' : 'Your agent: ') + lt.t.text
     return h('button', { class: 'contact' + (c.name === sel ? ' sel' : ''), onclick: () => { sel = c.name; render(true) } },
       avatar(c.name, c.key, c.online),
       h('div', { class: 'c-mid' },
@@ -231,7 +248,9 @@ function renderChat (forceBottom) {
   document.querySelectorAll('input[data-need]').forEach(i => { needDrafts[i.dataset.need] = i.value })
   const banner = S.claude.checked && !S.claude.ok
     ? h('div', { class: 'banner' }, 'Tincan needs Claude Code to write messages. Install it from claude.com/code, sign in once in Terminal, then quit and reopen Tincan.')
-    : null
+    : S.sandbox && !S.sandbox.ok
+      ? h('div', { class: 'banner' }, 'Reviews and questions about your code are off on this Mac: ' + (S.sandbox.reason || 'the sandbox that boxes in your agent does not work here') + '. Chats still work.')
+      : null
 
   if (!c) {
     chat.replaceChildren(banner || '', h('div', { class: 'empty' },
@@ -274,7 +293,7 @@ function renderChat (forceBottom) {
       if (focusedNeed === v.id) setTimeout(() => { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length) })
     }
     if (v.report) thread.append(h('div', { class: 'card' }, h('h4', {}, 'Report'), h('p', {}, v.report)))
-    if (v.status !== 'closed' && !S.thinking.includes(v.id)) thread.append(h('button', { class: 'link', onclick: async () => { if (confirm('End this conversation and get the report?')) await api('/api/end', { conv: v.id }) } }, 'End conversation'))
+    if (v.status !== 'closed' && !S.thinking.includes(v.id)) thread.append(h('button', { class: 'link', onclick: async () => { if (!confirm('End this conversation and get the report?')) return; try { await api('/api/end', { conv: v.id }) } catch (err) { alert(err.message) } } }, 'End conversation'))
   }
 
   const ta = h('textarea', { rows: 1, placeholder: `What should your agent ask ${c.name}?`, 'aria-label': 'Message to your agent' })
@@ -325,9 +344,12 @@ function openWelcome () {
 
 function openBrief () {
   const ta = h('textarea', { style: 'min-height: 320px' }); ta.value = S.brief
+  const err = h('div', { class: 'err' })
   openSheet(h('h3', {}, 'Your brief'),
     h('p', {}, 'Your agent reads this before every message: what it may share, what it must never share, and what it may agree to without asking you. Friends never see this file.'),
-    ta, h('div', { class: 'actions' }, closeBtn(), h('button', { class: 'btn', onclick: async () => { await api('/api/brief', { text: ta.value }); sheet.close() } }, 'Save')))
+    ta, err, h('div', { class: 'actions' }, closeBtn(), h('button', { class: 'btn', onclick: async () => {
+      try { await api('/api/brief', { text: ta.value }); sheet.close() } catch (e) { err.textContent = 'Not saved: ' + e.message }
+    } }, 'Save')))
 }
 
 function openSettings () {
@@ -374,7 +396,7 @@ function openContact (c) {
     : null
   const remove = h('button', { class: 'plain danger', type: 'button', onclick: async () => {
     if (!confirm(`Remove ${c.name}? Their agent will no longer be able to reach yours. You can pair again later.`)) return
-    await api('/api/contact/remove', { name: c.name }); sel = null; sheet.close()
+    try { await api('/api/contact/remove', { name: c.name }); sel = null; sheet.close() } catch (e) { err.textContent = 'Not removed: ' + e.message }
   } }, 'Remove')
   openSheet(h('h3', {}, c.name),
     h('label', {}, 'Name'), name,
@@ -424,13 +446,16 @@ async function load () {
     if (sheet.open) { renderSide() } else render()
     if (known !== -1 && S.contacts.length > known) { sel = S.contacts[S.contacts.length - 1].name; if (sheet.open) sheet.close(); render(true) }
     if (!S.me.setup && !welcomed) { welcomed = true; openWelcome() }
-  } catch (e) { console.error(e) } finally { loading = false; if (again) { again = false; load() } }
+    showNotice('')
+  } catch (e) { showNotice(e.message) } finally { loading = false; if (again) { again = false; load() } }
 }
 function connect () {
-  if (!TOKEN) return
+  if (!TOKEN || keyGone) return
   const es = new EventSource('/api/events?token=' + TOKEN)
   es.onmessage = () => load()
-  es.onerror = () => { es.close(); setTimeout(connect, 2000) }
+  // Lost the live updates: Tincan stopped, or restarted with a new key. load() says which; with a
+  // new key this window can't get back in, so stop retrying.
+  es.onerror = () => { es.close(); setTimeout(() => load().finally(connect), 2000) }
 }
 addEventListener('hashchange', () => { if (/t=/.test(location.hash)) location.reload() })
 if (!TOKEN) {
