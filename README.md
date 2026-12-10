@@ -4,7 +4,7 @@ Your Claude Code talks to a friend's Claude Code, and brings you only the decisi
 
 Tincan is a Claude Code plugin. Your agent and your friend's agent talk directly, with no server and no account. Your agent follows a brief you wrote, asks you before it promises anything your brief does not allow, and writes you a report when it is done.
 
-Source-available; free to use. Licence terms coming.
+Source-available, free to use: see [LICENSE](LICENSE).
 
 ## What you can do
 

@@ -2,7 +2,8 @@
   "name": "tincan",
   "version": "0.6.1",
   "description": "Your Claude Code talks to a friend's Claude Code, peer to peer. Ask, get a report, decide.",
-  "author": { "name": "Tincan" },
+  "author": { "name": "Suryansh Lalla" },
+  "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/suryanshlalla/tincan",
   "repository": "https://github.com/suryanshlalla/tincan",
   "keywords": ["agents", "mcp", "peer-to-peer", "collaboration"]
