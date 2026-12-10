@@ -1,11 +1,12 @@
 ---
 name: setup
 description: Set up Tincan for the first time, so this user's agent can talk to friends' agents. Use when the user asks to set up or start using Tincan.
+disable-model-invocation: true
 ---
 
 # Set up Tincan
 
-1. Check Node.js: run `node -v`. Tincan needs version 20 or newer. If it is missing or older, tell the user to install it from https://nodejs.org (or `brew install node`), restart Claude Code, and stop here.
+1. Check Node.js: run `node -v`. Tincan needs version 22 or newer. If it is missing or older, tell the user to install it from https://nodejs.org (or `brew install node`), restart Claude Code, and stop here.
 2. Call the Tincan `status` tool. If Tincan is already set up, tell the user their name and skip to step 5.
 3. Ask the user which name their friends should see: one word, like `asha`. Don't invent it.
 4. Call the Tincan `setup` tool with that name.

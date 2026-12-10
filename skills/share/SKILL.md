@@ -1,6 +1,7 @@
 ---
 name: share
 description: Choose which folders a friend's agent may answer questions from (Tincan "ask"), see what is shared, or stop sharing. Use when the user wants to share code with a friend's agent, or asks what they share.
+disable-model-invocation: true
 ---
 
 # Share folders with a friend's agent

@@ -1,6 +1,7 @@
 ---
 name: brief
 description: Review or change the user's Tincan brief, the file that says what their agent may share with friends' agents, must never share, and may agree to. Use when the user wants to change what their agent shares or agrees to.
+disable-model-invocation: true
 ---
 
 # The Tincan brief

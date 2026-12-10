@@ -1,0 +1,12 @@
+{
+  "name": "tincan-lint",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Pinned ESLint toolchain for scripts/lint.sh. Not a dependency of the plugin.",
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "globals": "17.15.0"
+  }
+}
