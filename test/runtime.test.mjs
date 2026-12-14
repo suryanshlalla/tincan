@@ -37,3 +37,31 @@ test('a bad uiPort is named in the reason, not "did not start in time" (tester T
   assert.equal(r.ok, false)
   assert.match(r.reason, /"uiPort" .* must be a whole number from 1024 to 65535/)
 })
+
+// Fable #2: the `tincan` command for the user's own terminal follows the newest code folder, like
+// the launcher: plugin updates move the code, and an older session must not point it back.
+test('the tincan command in Tincan\'s folder follows the newest code folder', () => {
+  const ROOT = R.ROOT
+  const shim = S.CLI_PATH
+  const read = () => fs.readFileSync(shim, 'utf8')
+  R.writeLauncher()
+  assert.ok(read().includes(`# version ${R.VERSION}\n`))
+  assert.ok(read().includes(`exec "$NODE" '${path.join(ROOT, 'cli.js')}' "$@"`))
+  assert.equal(fs.statSync(shim).mode & 0o777, 0o700)
+  fs.writeFileSync(shim, '#!/bin/sh\n# version 0.0.1\n# root /home/x/old\n') // an older version's
+  R.writeLauncher()
+  assert.ok(read().includes(path.join(ROOT, 'cli.js')))
+  const newer = fs.mkdtempSync(path.join(root, 'newer-')); fs.writeFileSync(path.join(newer, 'cli.js'), '')
+  fs.writeFileSync(shim, `#!/bin/sh\n# version 99.0.0\n# root ${newer}\n`)
+  R.writeLauncher()
+  assert.ok(read().includes(`# root ${newer}`), 'a newer version is left in place')
+  fs.rmSync(newer, { recursive: true })
+  R.writeLauncher()
+  assert.ok(read().includes(path.join(ROOT, 'cli.js')), 'unless its code folder is gone')
+})
+
+test('commands are shown with ~ for the home folder, and quoted when they need it', () => {
+  assert.equal(S.shownPath('/home/x/.tincan/bin/tincan', '/home/x'), '~/.tincan/bin/tincan')
+  assert.equal(S.shownPath('/srv/t/bin/tincan', '/home/x'), '/srv/t/bin/tincan')
+  assert.equal(S.shownPath("/home/x/my it's/bin/tincan", '/home/x'), "'/home/x/my it'\\''s/bin/tincan'")
+})

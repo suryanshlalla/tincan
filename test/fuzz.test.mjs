@@ -52,7 +52,7 @@ const jsonValue = (depth = 0) => {
   }
 }
 
-const REAL_TOOLS = ['status', 'setup', 'contacts', 'pair', 'remove', 'talk', 'ask', 'revoke', 'list', 'send', 'review', 'accept', 'inbox', 'show', 'answer', 'end']
+const REAL_TOOLS = ['status', 'setup', 'contacts', 'pair', 'remove', 'talk', 'ask', 'revoke', 'list', 'send', 'review', 'accept', 'received', 'search', 'inbox', 'show', 'answer', 'end']
 const METHODS = ['initialize', 'ping', 'tools/list', 'tools/call', 'resources/list', 'prompts/list', 'nope', 'notifications/initialized', '', 'x'.repeat(300)]
 // tools/call params can never reach a real handler: either an unknown tool, or a real tool plus an argument
 // the schema rejects, so nothing touches the daemon or the network.
@@ -172,12 +172,12 @@ test('mcp.js survives ~2000 fuzzed JSON-RPC lines over stdio', { timeout: 120000
   } finally { child.kill() }
 })
 
-// The real handlers of all 16 tools, set up and with a "running" daemon (a status file naming
+// The real handlers of all 18 tools, set up and with a "running" daemon (a status file naming
 // this process, so no network), fed hostile arguments: names of Object.prototype properties,
 // huge strings, wrong types, control and bidi characters. Every string has at least one control
 // character, so no name, code or id is valid and nothing reaches a friend, the network or a folder
 // outside this home; a few plausible values (a real contact, a real conversation) let calls go deeper.
-test('all 16 tool handlers survive hostile arguments; friend text stays fenced', { timeout: 120000 }, async () => {
+test('all 18 tool handlers survive hostile arguments; friend text stays fenced', { timeout: 120000 }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-fuzz-tools-'))
   const proj = path.join(home, 'proj'); fs.mkdirSync(proj)
   const write = (f, v) => fs.writeFileSync(path.join(home, f), JSON.stringify(v), { mode: 0o600 })
@@ -208,7 +208,7 @@ test('all 16 tool handlers survive hostile arguments; friend text stays fenced',
     if (r < 0.7) return JSON.parse('{"__proto__": {"polluted": 1}, "constructor": "x"}')
     return pick([0, -1, 1.5, 2 ** 53, 121, 1e308, true, false, {}, [], '5'])
   }
-  const plausible = { contact: () => 'ben', id: () => pick([conv, 'last']), transcript: () => rnd() < 0.5 }
+  const plausible = { contact: () => 'ben', friend: () => 'ben', id: () => pick([conv, 'last']), transcript: () => rnd() < 0.5, query: () => pick(['fuzz-friend', 'q']), file: () => pick(['a.txt', '../identity.json']) }
 
   const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: { ...process.env, TINCAN_HOME: home, CLAUDE_PROJECT_DIR: proj }, stdio: ['pipe', 'pipe', 'pipe'], cwd: proj })
   let exited = null
@@ -268,7 +268,7 @@ test('all 16 tool handlers survive hostile arguments; friend text stays fenced',
         if (line.includes('daemon.js') && line.includes('TINCAN_HOME=' + home)) process.kill(Number(line.trim().split(' ')[0]), 'SIGTERM')
       }
     } catch {}
-    fs.rmSync(home, { recursive: true, force: true })
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }) // a stopping daemon may still write
   }
 })
 

@@ -17,18 +17,23 @@ import { fileURLToPath } from 'node:url'
 import Hyperswarm from 'hyperswarm'
 import b4a from 'b4a'
 import {
-  P, HOME, lockDown, readJSON, writeJSON, writeText, newId, now, loadIdentity, loadConfig,
+  P, HOME, CLI, lockDown, readJSON, writeJSON, writeText, newId, now, loadIdentity, loadConfig,
   loadContacts, contactByKey, findContact, loadConv, saveConv, listConvs, listIndex, rebuildIndex, markTurnDelivered, readMemory, readPrevMemory, writeMemory, updateContact,
-  removeContact, renameContact, nameTaken, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event, daemonRunning
+  removeContact, renameContact, nameTaken, newPairCode, normalizeCode, pairKeys, safetyCode, clean, event, daemonRunning, answerKey, markSeen
 } from './lib/store.js'
-import { think, compileMemory, agentTurns, recoverAction, roomForMessage, readProfile, engineEnv, neverShareValues, checkOutgoing } from './lib/brain.js'
+import { think, compileMemory, agentTurns, recoverAction, roomForMessage, readProfile, engineEnv, neverShareValues, checkOutgoing, stopEngines } from './lib/brain.js'
 import { createTransfers } from './lib/transfer.js'
 import * as worker from './lib/worker.js'
 import { envCard } from './lib/envcard.js'
-import { sharesFor, buildSnapshot, pruneSnapshots, revokeFor, removeShare, removeTmp, expandHome } from './lib/share.js'
+import { validShares, badShareText, buildSnapshot, pruneSnapshots, revokeFor, removeShare, removeTmp, expandHome } from './lib/share.js'
+import { writeLauncher } from './lib/runtime.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const PAIR_WINDOW_MS = 10 * 60 * 1000
+// Joining a friend's code: they made it and are already listening, so it connects within seconds
+// when the code is right. After this long, no one with that code is there: say so and close it.
+// Tests only: TINCAN_JOIN_MS shortens it (it can never make it longer).
+const JOIN_WINDOW_MS = Number(process.env.TINCAN_JOIN_MS) > 0 && Number(process.env.TINCAN_JOIN_MS) < 90000 ? Number(process.env.TINCAN_JOIN_MS) : 90 * 1000
 const MAX_LINE = 64 * 1024 // one protocol message
 const OUTBOX_TTL_MS = 14 * 24 * 3600 * 1000 // undelivered messages expire after 14 days
 // Tests only: TINCAN_UNPAIRED_MS shortens the stranger timeout (it can never make it longer).
@@ -41,7 +46,9 @@ const isId = (x) => typeof x === 'string' && ID_RE.test(x)
 
 lockDown()
 const id = loadIdentity()
-if (!id) { console.error('tincan: no identity yet. Run: tincan init <your-name>'); process.exit(1) }
+if (!id) { console.error('tincan: no identity yet. Run /tincan:setup in Claude Code first.'); process.exit(1) }
+// The launcher and the `tincan` command for the user's terminal follow this version's code folder.
+try { writeLauncher() } catch (e) { console.error('Could not write the tincan command:', e.message) }
 const myKey = id.publicKey
 const VERSION = JSON.parse(fs.readFileSync(path.join(here, 'package.json'), 'utf8')).version
 
@@ -96,7 +103,7 @@ function writeStatus () {
   try { writeStatusFile() } catch (e) { log('could not write status:', e.message) }
 }
 function writeStatusFile () {
-  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here, claude: claudeInfo, engineError, sandbox: sandboxInfo, net: ready ? netState() : null })
+  writeJSON(P.status, { pid: process.pid, name: id.name, started, updated: now(), online: ready ? [...live.keys()].filter(isOnline).map(nameOf) : [], pairing: ready && !!pairingActive(), starting: !ready, app: `http://127.0.0.1:${cfg.uiPort}`, version: VERSION, root: here, claude: claudeInfo, engineError, sandbox: sandboxInfo, net: ready ? netState() : null })
 }
 // Can this machine be reached? Cheap getters on the DHT node. Never the IP address or port.
 function netState () {
@@ -147,16 +154,24 @@ const pairingActive = () => pairing && Date.now() < pairing.until
 const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest()
 const sameSecret = (a, b) => typeof a === 'string' && typeof b === 'string' && crypto.timingSafeEqual(sha(a), sha(b))
 
+// A short fingerprint of a code's DHT topic (public anyway), kept on the contact it paired with, so
+// joining that code again says who it was instead of waiting for no one.
+const codeTag = (topic) => crypto.createHash('sha256').update(topic).digest('hex').slice(0, 16)
+
 // raw empty = make a new code. Returns the code (shown to the person who made it).
 function startPairing (raw, reqId = null) {
-  const code = raw && String(raw).trim() ? normalizeCode(raw) : normalizeCode(newPairCode())
-  if (pairing) stopPairing('replaced')
+  const joining = !!(raw && String(raw).trim())
+  const code = joining ? normalizeCode(raw) : normalizeCode(newPairCode())
   const { topic, mac } = pairKeys(code)
-  pairing = { code: code.match(/.{4}/g).join('-'), topic, mac, until: Date.now() + PAIR_WINDOW_MS, reqId }
+  const used = joining && Object.entries(loadContacts()).find(([, c]) => c.pairCode === codeTag(topic))
+  if (used) throw new Error(`already paired with ${used[0]} using this code. Nothing was changed. To pair again, one of you makes a new code`)
+  if (pairing) stopPairing('replaced')
+  const ms = joining ? JOIN_WINDOW_MS : PAIR_WINDOW_MS
+  pairing = { code: code.match(/.{4}/g).join('-'), topic, mac, until: Date.now() + ms, reqId, joining }
   unban() // e.g. a friend removed earlier, who now pairs again
-  log('pairing open for 10 minutes')
+  log(joining ? `joining a pairing code for ${Math.round(ms / 1000)} seconds` : 'pairing open for 10 minutes')
   swarm.join(pairing.topic, { server: true, client: true })
-  setTimeout(() => { if (pairing && Date.now() >= pairing.until) stopPairing('timed out') }, PAIR_WINDOW_MS + 1000)
+  setTimeout(() => { if (pairing && Date.now() >= pairing.until) stopPairing('timed out') }, ms + 1000)
   changed()
   return pairing.code
 }
@@ -171,6 +186,8 @@ function stopPairing (why) {
   if (!pairing) return
   swarm.leave(pairing.topic).catch(() => {})
   log('pairing closed:', why)
+  // Whoever joined this code (MCP, CLI) learns that it failed, instead of "still trying".
+  if (why === 'timed out' && pairing.joining) writeJSON(P.status + '.pair', { code: pairing.code, until: pairing.until, reqId: pairing.reqId, failed: `no one with that code answered within ${Math.round(JOIN_WINDOW_MS / 1000)} seconds, so nothing was paired and the code was closed. Check the code with your friend: it must be one their Tincan made in the last 10 minutes, and their Tincan must be running. Then join it again` })
   pairing = null
   changed()
 }
@@ -206,7 +223,14 @@ swarm.on('connection', (conn) => {
   const dec = new StringDecoder('utf8')
   conn.on('error', () => {})
   conn.on('drain', () => { if (live.get(peer) === conn && peerCaps.get(peer)?.includes('xfer')) transfers.pump(peer) }) // the stream has room again: continue a handoff
-  conn.on('close', () => { if (live.get(peer) === conn) { live.delete(peer); peerCaps.delete(peer); updateContactByKey(peer, { lastSeen: now() }); log('offline:', nameOf(peer)); writeStatus(); changed() } })
+  conn.on('close', () => {
+    if (!stopping && !helloed.has(conn) && contactByKey(peer)) { // (shutdown closes every connection)
+      const n = (noHello.get(peer) || 0) + 1
+      noHello.set(peer, n)
+      if (n >= 3) markRefused(peer, 'it closed the connection 3 times in a row before saying hello')
+    }
+    if (live.get(peer) === conn) { live.delete(peer); peerCaps.delete(peer); updateContactByKey(peer, { lastSeen: now() }); log('offline:', nameOf(peer)); writeStatus(); changed() }
+  })
   conn.on('data', (d) => {
     buf += dec.write(d)
     let i
@@ -246,6 +270,25 @@ swarm.on('connection', (conn) => {
 })
 
 function nameOf (key) { return contactByKey(key)?.name || key.slice(0, 8) }
+
+// Online means their Tincan said hello on this connection: a friend whose Tincan no longer has us
+// (they removed us) never does, so it never shows as online.
+const helloed = new WeakSet() // connections whose peer said hello
+const isOnline = (key) => live.has(key) && helloed.has(live.get(key))
+
+// What we can tell when a friend's Tincan turns ours away. Usually we can't: their firewall drops
+// us without a word, which looks just like being offline. But when a contact asks us to pair (only
+// a Tincan that doesn't have us does that), or closes 3 connections in a row before saying hello,
+// they don't accept us any more. Marked on the contact (contacts, status) until they say hello again
+// or we pair again; talk, ask and send refuse to start meanwhile.
+const noHello = new Map() // contact key -> connections in a row that closed before their hello
+function markRefused (peer, why) {
+  const c = contactByKey(peer)
+  if (!c || c.refused) return
+  updateContact(c.name, { refused: now() })
+  log(`${c.name}'s Tincan is not accepting this one (${why}); they may have removed you`)
+  writeStatus(); changed()
+}
 
 // ---------------- outbox (survives restarts; resent until acknowledged) ----------------
 const outFile = (peer) => path.join(P.outbox, peer + '.json')
@@ -313,7 +356,14 @@ function serial (key, fn) {
   return next
 }
 
-function save (conv) { conv.updated = now(); saveConv(conv); changed() }
+function save (conv) {
+  conv.updated = now()
+  // When it starts waiting on a new question, note when: an answer without a key (an older
+  // Tincan's) that was made before then was for an earlier question (see answer).
+  const k = answerKey(conv)
+  if (k && conv.askedKey !== k) { conv.askedKey = k; conv.askedAt = conv.updated }
+  saveConv(conv); changed()
+}
 
 // Every text that goes to a friend passes checkOutgoing (brain.js): anything that looks like a key
 // or token, and anything from the brief's "must never share" list. It names the kind, never the value.
@@ -331,6 +381,7 @@ function sendTurn (conv, text, end, extra = {}) {
   conv.turns.push({ from: 'me', text, at: msg.at, id: msg.id })
   if (end) conv.status = 'closed'
   save(conv)
+  if (!contactByKey(conv.peer)) return log(`not sent: ${conv.peerName} is no longer a contact [${conv.id}]`) // removed meanwhile
   enqueue(conv.peer, msg)
   event('msg_out', { conv: conv.id, peer: conv.peer.slice(0, 8), chars: text.length })
   log(`-> ${conv.peerName} [${conv.id}]${end ? ' (end)' : ''}: ${text.slice(0, 100)}`)
@@ -359,7 +410,7 @@ function finish (conv, report) {
   // (a one-message conversation from a friend must not be a cheap way to seed notes). Questions
   // and handoffs never update notes: no model run the owner didn't approve, and a friend's
   // question text never lands in them.
-  if (conv.kind || !conv.turns.some(t => t.from === 'me')) return
+  if (conv.kind || !conv.turns.some(t => t.from === 'me') || !contactByKey(conv.peer)) return
   serial('mem:' + conv.peer, async () => {
     const mem = await compileMemory(loadConv(conv.id) || conv)
     if (mem) { writeMemory(conv.peer, mem); updateContactByKey(conv.peer, { memoryUpdated: now() }); log(`memory of ${conv.peerName} updated`); changed() }
@@ -430,11 +481,21 @@ async function step (conv, mode) {
 const MAX_QUEUED = 20
 const queuedMsgs = new Map() // peer -> messages waiting in conversation queues
 
+const pairAsked = new WeakSet() // connections whose pair request already marked the friend
 async function handle (peer, conn, msg) {
-  if (msg.t === 'pair') return onPair(peer, conn, msg)
+  if (msg.t === 'pair') {
+    // Once per connection: pair and hello in turns would otherwise rewrite contacts.json and the
+    // log as fast as a friend can send.
+    if (!pairingActive() && contactByKey(peer) && !pairAsked.has(conn)) { pairAsked.add(conn); markRefused(peer, 'it asked to pair again') }
+    return onPair(peer, conn, msg)
+  }
   const contact = contactByKey(peer)
   if (!contact) return msg.t === 'hello' ? onStrangerHello(peer, conn) : undefined
-  if (msg.t === 'hello') return onHello(peer, contact, msg)
+  if (msg.t === 'hello') {
+    helloed.add(conn); noHello.delete(peer)
+    if (live.get(peer) === conn) { writeStatus(); changed() }
+    return onHello(peer, contact, msg)
+  }
   if (msg.t === 'xfer' || msg.t === 'chunk' || msg.t === 'xdone') return transfers.handle(peer, msg)
   if (msg.t === 'xack') { await transfers.handle(peer, msg); return onXack(peer, msg.xfer) }
   if (msg.t === 'ack') return isId(msg.id) ? acked(peer, msg.id) : undefined
@@ -472,7 +533,7 @@ async function onMsg (peer, conn, contact, msg) {
   // the turn cap in all. The rest is noise (or flooding).
   if (!roomForMessage(conv, conv.maxTurns || loadConfig().maxTurns)) { if (quietly(peer)) log(`ignoring extra messages from ${contact.name} [${conv.id}]`); return ack() }
   // end, hold and kind are kept so a restart knows what this message still needs (recoverAction).
-  const replyKind = msg.kind === 'answer' || msg.kind === 'no-answer' ? { kind: msg.kind } : {}
+  const replyKind = msg.kind === 'answer' || msg.kind === 'no-answer' ? { kind: msg.kind, ...(msg.noShares === true ? { noShares: true } : {}) } : {}
   conv.turns.push({ from: 'them', text: clean(msg.text).slice(0, isAsk ? 2000 : 8000), at: now(), id: msg.id, ...(msg.end ? { end: true } : {}), ...(msg.hold === true ? { hold: true } : {}), ...replyKind })
   const wasClosed = conv.status === 'closed'
   if (wasClosed && !msg.end) { conv.status = 'open'; conv.report = null; conv.reopened = (conv.reopened || 0) + 1 } // they came back to it
@@ -532,6 +593,7 @@ function onHello (peer, contact, msg) {
   if (contact.proto !== proto) patch.proto = proto
   if (JSON.stringify(contact.caps) !== JSON.stringify(caps)) patch.caps = caps
   if ((contact.agent || null) !== agent) patch.agent = agent
+  if (contact.refused) { patch.refused = undefined; log(`${contact.name}'s Tincan accepts this one again`) } // JSON leaves undefined out
   if (Object.keys(patch).length) updateContactByKey(peer, patch)
   if (caps.includes('xfer')) transfers.pump(peer, { restart: true }) // new connection: start unfinished handoffs from the top
   else failOldPeerHandoffs(peer)
@@ -548,9 +610,15 @@ function failOldPeerHandoffs (peer) {
   }
 }
 
+// The tools check this first (actions.js refusedError); this covers the app and a race.
+function checkReachable (c) {
+  if (c.refused) throw new Error(`${c.name}'s Tincan is not accepting yours (they may have removed you). To connect again, pair again`)
+}
+
 function startHandoff (req) {
   const c = findContact(req.peer)
   if (!c) throw new Error('no contact ' + req.peer)
+  checkReachable(c)
   const kind = req.kind === 'review' ? 'review' : 'files'
   const note = String(req.note || '').trim().slice(0, 2000)
   // The note goes to the friend as it is (the handoff tool checks it too).
@@ -689,8 +757,15 @@ function filesHere (att) {
 }
 
 // Files gone before a review: close with a fixed message instead of reviewing an empty folder
-// (which would tell the friend their files were missing).
+// (which would tell the friend their files were missing). Files nobody answered for 14 days are
+// deleted by the cleanup together with their transfer record: those were never taken.
 function filesGone (conv) {
+  const att = conv.attachments?.at(-1)
+  const expired = !(Date.now() - Date.parse(conv.created) < OUTBOX_TTL_MS) && !(att?.xfer && transfers.status(att.xfer, conv.peer))
+  if (expired) {
+    sendTurn(conv, `${id.name} didn't get to these files within 14 days, so they expired and were deleted unread. Nothing was run.`, true)
+    return finish(loadConv(conv.id) || conv, `${conv.peerName}'s files waited 14 days for your answer, so they expired and were deleted unread. Nothing was run. ${conv.peerName} was told.`)
+  }
   sendTurn(conv, `${id.name} took the files without an agent review.`, true)
   return finish(loadConv(conv.id) || conv, `${conv.peerName}'s files are no longer in quarantine (moved or deleted), so your agent did not review them. ${conv.peerName} was told you took them without an agent review.`)
 }
@@ -720,6 +795,7 @@ async function reviewHandoff (conv) {
     r = await worker.review({ dir: att.dir, kind: conv.kind || 'files', note, files: att.files, env: await envCard() })
   } catch (e) { r = { ok: false, error: e.message } } finally { thinking.delete(conv.id); changed() }
   conv = loadConv(conv.id) || conv
+  if (conv.status === 'closed') return // e.g. the friend was removed while the reviewer ran
   if (!r.ok && r.retry === false) {
     // It would fail the same way again (e.g. the files include .claude/): finish instead of offering "try again".
     const why = String(r.error || 'unknown error').slice(0, 300)
@@ -801,6 +877,7 @@ function runWorkerFor (conv) {
 function startAsk (req) {
   const c = findContact(req.peer)
   if (!c) throw new Error('no contact ' + req.peer)
+  checkReachable(c)
   const question = String(req.question || '').trim().slice(0, 2000)
   if (!question) throw new Error('empty question')
   const problem = checkOutgoing(question) // the ask tool checks it too
@@ -828,15 +905,17 @@ function onAskReply (conv, msg) {
 const askedText = (conv) => conv.turns.find(t => t.from === 'them')?.text || ''
 const folderNames = (folders) => folders.map(f => path.basename(expandHome(f))).join(', ')
 
-function noShares (conv) {
-  sendTurn(conv, `${id.name} doesn't share code with you through Tincan. Ask in a normal conversation (talk) instead.`, true, { kind: 'no-answer' })
-  return finish(loadConv(conv.id) || conv, `${conv.peerName}'s agent asked about your code: "${askedText(conv).slice(0, 300)}". You share no folders with ${conv.peerName}, so it got a polite no. To share: /tincan:share.`)
+// bad: shares.json entries for this friend that can't be shared (validShares), named by number.
+function noShares (conv, bad = []) {
+  sendTurn(conv, `${id.name} doesn't share code with you through Tincan. Ask in a normal conversation (talk) instead.`, true, { kind: 'no-answer', noShares: true })
+  const why = bad.length ? `shares.json lists folders for ${conv.peerName}, but none can be shared: ${badShareText(bad)}` : `You share no folders with ${conv.peerName}`
+  return finish(loadConv(conv.id) || conv, `${conv.peerName}'s agent asked about your code: "${askedText(conv).slice(0, 300)}". ${why}, so it got a polite no. To share: /tincan:share.`)
 }
 
 function onAsk (conv, contact) {
-  const folders = sharesFor(contact.name)
+  const { folders, bad } = validShares(contact.name)
   event('ask_in', { conv: conv.id, peer: conv.peer.slice(0, 8), shared: folders.length })
-  if (!folders.length) return noShares(conv) // no model run
+  if (!folders.length) return noShares(conv, bad) // no model run
   if (contact.allow?.ask) { conv.status = 'open'; conv.consented = true; save(conv); return answerAsk(conv) }
   conv.status = 'waiting'
   conv.pending = 'consent'
@@ -853,8 +932,8 @@ async function runAsk (convId) {
   let conv = loadConv(convId)
   if (!conv || conv.status !== 'open' || !conv.consented) return
   const contact = contactByKey(conv.peer)
-  const folders = contact ? sharesFor(contact.name) : []
-  if (!folders.length) return noShares(conv) // the share was removed after they asked
+  const { folders, bad } = contact ? validShares(contact.name) : { folders: [], bad: [] }
+  if (!folders.length) return noShares(conv, bad) // the share was removed after they asked
   const q = askedText(conv)
   // Never retried in a loop: on any failure the friend hears "couldn't answer" once, and the
   // owner's report has the real reason.
@@ -875,7 +954,7 @@ async function runAsk (convId) {
   // The friend may have been removed, or the share or "always" revoked, while the worker ran.
   const still = contactByKey(conv.peer)
   if (!still) return finish(conv, `${conv.peerName} was removed while your agent was answering their question. Nothing was sent.`)
-  if (!sharesFor(still.name).length) return noShares(conv)
+  if (!validShares(still.name).folders.length) return noShares(conv)
   if (!r.ok) return cantAnswer(String(r.error || 'unknown error').slice(0, 300))
   const text = worker.formatAnswer(r)
   // The snapshot was scanned, but check what actually leaves too. Name the kind of hit, never the value.
@@ -901,7 +980,7 @@ function cleanupLocal () {
       if (fs.statSync(file).mtimeMs < weekAgo) fs.rmSync(file, { force: true })
     }
   } catch {}
-  try { pruneSnapshots(Object.entries(loadContacts()).filter(([name]) => sharesFor(name).length).map(([, c]) => c.key)) } catch (e) { log('snapshot cleanup failed:', e.message) }
+  try { pruneSnapshots(Object.entries(loadContacts()).filter(([name]) => validShares(name).folders.length).map(([, c]) => c.key)) } catch (e) { log('snapshot cleanup failed:', e.message) }
 }
 
 // Their side refused a message (over its limits): close with a report instead of waiting forever.
@@ -928,13 +1007,31 @@ function quietly (peer) {
   lastNoise.set(peer, t); return true
 }
 
-// After removing a contact: drop the connection, the queue and the network lookup.
-function forget (key) {
+// After removing a contact: drop the connection, the queue and the network lookup. Their
+// conversations still going close with a report (nothing more is sent or received in them), files
+// we were still sending them are cancelled, and files they sent that are still in quarantine go.
+function forget (key, name) {
   if (!key) return
   live.get(key)?.destroy(); live.delete(key)
   try { swarm.leavePeer(b4a.from(key, 'hex')) } catch {}
   fs.rmSync(outFile(key), { force: true })
   fs.rmSync(path.join(P.snapshots, key.slice(0, 16)), { recursive: true, force: true })
+  for (const row of listIndex()) {
+    if (row.peer !== key || row.status === 'closed') continue
+    serial(row.id, async () => {
+      const conv = loadConv(row.id)
+      if (!conv || conv.status === 'closed') return
+      const files = conv.kind === 'files' || conv.kind === 'review' ? (conv.role === 'responder' ? ' Their files were deleted from quarantine.' : ' Files not yet delivered were not sent.') : ''
+      log(`closing [${conv.id}]: ${name} was removed`)
+      finish(conv, `Closed: you removed ${name} from your friends, so nothing more was sent or received.${files}`)
+    })
+  }
+  // After the conversations are queued to close, so their reports say why (not "did not reach").
+  for (const rec of transfers.list()) {
+    if (rec.peer !== key) continue
+    if (rec.dir === 'out') transfers.cancel(rec.id, 'you removed this friend')
+    else transfers.discard(key, rec.id)
+  }
 }
 
 // Pairing on the wire. Each side first sends { t:'pair', p1: proof }: a proof without a name.
@@ -972,8 +1069,9 @@ function onPair (peer, conn, msg) {
   // Never overwrite someone you already have, and never a second "Bob" next to "bob".
   if (!existing && nameTaken(contacts, name)) { const base = name.slice(0, 24) + '-' + peer.slice(0, 4); name = base; for (let i = 2; nameTaken(contacts, name); i++) name = base + i }
   if (!existing) removeShare(name) // a new friend never inherits folders listed for an old contact of that name
-  contacts[name] = { rules: '', ...(existing || {}), key: peer, added: existing?.added || now(), safety: safetyCode(myKey, peer), lastSeen: now() }
+  contacts[name] = { rules: '', ...(existing || {}), key: peer, added: existing?.added || now(), safety: safetyCode(myKey, peer), lastSeen: now(), pairCode: codeTag(pairing.topic) }
   delete contacts[name].name
+  delete contacts[name].refused // paired again: they have us now
   writeJSON(P.contacts, contacts)
   log(`paired with ${name} (${peer.slice(0, 16)}...), safety code ${contacts[name].safety}`)
   notify(`Paired with ${name}'s agent. Safety code ${contacts[name].safety}`)
@@ -988,20 +1086,39 @@ function onPair (peer, conn, msg) {
   flush(peer)
 }
 
+function removeFriend (name) {
+  const c = findContact(name)
+  if (!c) throw new Error('no contact ' + name)
+  forget(removeContact(c.name), c.name); removeShare(c.name); changed()
+}
+
 function updateContactByKey (key, patch) { const c = contactByKey(key); if (c) updateContact(c.name, patch) }
 
 // Per-friend limits, so a friend's agent (or a bug) cannot burn your Claude quota or RAM.
 // Questions about your code have their own daily limit, so they don't use up a friend's chats.
+// Kept in quotas.json, so a restart doesn't reset them; only the last day's times are kept.
+const DAY_MS = 24 * 3600e3
+const times = (a, t, ms) => Array.isArray(a) ? a.filter(x => Number.isFinite(x) && x <= t && t - x < ms) : []
+const pruneQuota = (q, t) => ({ convs: times(q?.convs, t, DAY_MS), asks: times(q?.asks, t, DAY_MS), msgs: times(q?.msgs, t, 3600e3) })
 const quotas = new Map() // peer -> { convs: [times], asks: [times], msgs: [times] }
+{
+  const saved = readJSON(P.quotas, {})
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) for (const [k, q] of Object.entries(saved)) if (/^[a-f0-9]{64}$/.test(k)) quotas.set(k, pruneQuota(q, Date.now()))
+}
+function saveQuotas (t) {
+  const out = {}
+  for (const [k, q] of quotas) { const p = pruneQuota(q, t); if (p.convs.length || p.asks.length || p.msgs.length) out[k] = p }
+  try { writeJSON(P.quotas, out) } catch (e) { log('could not save the limits:', e.message) }
+}
 function quotaOk (peer, isNewConv, isAsk = false) {
   const cfg = loadConfig(); const t = Date.now()
-  const q = quotas.get(peer) || { convs: [], asks: [], msgs: [] }
-  q.convs = q.convs.filter(x => t - x < 24 * 3600e3); q.asks = q.asks.filter(x => t - x < 24 * 3600e3); q.msgs = q.msgs.filter(x => t - x < 3600e3)
+  const q = pruneQuota(quotas.get(peer), t)
   quotas.set(peer, q)
   const daily = isAsk ? q.asks : q.convs
   if (q.msgs.length >= cfg.msgsPerHour) return false
   if (isNewConv && daily.length >= (isAsk ? cfg.asksPerDay : cfg.newConvsPerDay)) return false
   q.msgs.push(t); if (isNewConv) daily.push(t)
+  saveQuotas(t)
   return true
 }
 
@@ -1009,6 +1126,7 @@ function quotaOk (peer, isNewConv, isAsk = false) {
 function startTalk (peerName, objective, maxTurns, convId) {
   const c = findContact(peerName)
   if (!c) throw new Error('no contact ' + peerName)
+  checkReachable(c)
   if (!String(objective || '').trim()) throw new Error('tell your agent what to ask')
   const conv = { id: isId(convId) ? convId : newId(), peer: c.key, peerName: c.name, role: 'initiator', objective: String(objective).trim(), status: 'open', turns: [{ from: 'human', text: String(objective).trim(), at: now(), id: newId() }], created: now(), updated: now(), maxTurns: maxTurns || loadConfig().maxTurns }
   save(conv)
@@ -1019,19 +1137,26 @@ function startTalk (peerName, objective, maxTurns, convId) {
   return conv.id
 }
 
-function answer (convId, text) {
+// key: the answerKey (store.js) of the question the owner answered. An answer for any other
+// question is ignored: a double call, two sessions answering at once, or a request file run again
+// after a restart must never answer the next question. No key (an older Tincan's request): it is
+// ignored if it was made (at) before the current question was asked.
+// saved() runs once the answer is saved (or ignored): its request file can go then, before a reply
+// that may take minutes, so a restart can't run it again.
+function answer (convId, text, key = null, saved = () => {}, at = null) {
   text = String(text || '').trim()
   if (!text) throw new Error('empty answer')
   return serial(convId, async () => {
     const conv = loadConv(convId)
-    if (!conv) throw new Error('no conversation ' + convId)
-    // Two sessions (or a double call) may answer the same question; only the first counts.
-    if (conv.status !== 'waiting') { log(`ignored an answer: [${conv.id}] is not waiting`); return }
-    if (conv.pending === 'consent') return onConsent(conv, text)
+    if (!conv) { saved(); throw new Error('no conversation ' + convId) }
+    const stale = key == null && typeof at === 'string' && typeof conv.askedAt === 'string' && at < conv.askedAt
+    if (conv.status !== 'waiting' || stale || (key != null && key !== answerKey(conv))) { saved(); log(`ignored an answer: [${conv.id}] is not waiting for that question`); return }
+    if (conv.pending === 'consent') { const next = onConsent(conv, text); saved(); return next } // its answer is saved before it returns
     conv.turns.push({ from: 'human', text, at: now(), id: newId(), answers: conv.question || null })
     event('answer', { conv: conv.id, peer: conv.peer.slice(0, 8), chars: text.length }) // counts only: the log keeps no words
     conv.status = 'open'; conv.question = null; conv.report = null
     save(conv)
+    saved()
     await step(conv, 'resume')
   })
 }
@@ -1084,28 +1209,39 @@ async function processRequests () {
     const req = readJSON(file, null)
     // Deleted only once handled: until its conversation is saved, `show` sees the request as queued,
     // and a crash in between leaves it to run at the next start. An answer or end may wait behind a
-    // reply that takes minutes, so its file goes only after its step (run again after a restart,
-    // both ignore a conversation that is no longer waiting, or is closed).
+    // reply that takes minutes. An end's file goes after its step (run again after a restart, it
+    // ignores a closed conversation); an answer's goes once the answer is saved, and an answer run
+    // again only counts for the question it was given for (see answer).
     let running = null
-    try { if (req) running = runRequest(req) } finally {
-      if (running) { runningReqs.add(f); running.finally(() => { fs.rmSync(file, { force: true }); runningReqs.delete(f) }) } else fs.rmSync(file, { force: true })
+    const drop = () => fs.rmSync(file, { force: true })
+    try { if (req) running = runRequest(req, drop) } finally {
+      if (running) { runningReqs.add(f); running.finally(() => { drop(); runningReqs.delete(f) }) } else drop()
     }
   }
 }
 
 // Returns the step's promise for answer and end (see processRequests), otherwise nothing.
-function runRequest (req) {
+// drop deletes the request file early (an answer, once it is saved).
+function runRequest (req, drop = () => {}) {
   // Its conversation exists already: it ran before a crash, but the file was never deleted.
   if (['talk', 'handoff', 'ask'].includes(req.type) && isId(req.convId) && loadConv(req.convId)) return log(`skipped a request that already ran [${req.convId}]`)
   try {
-    if (req.type === 'pair') { const code = startPairing(req.code, typeof req.reqId === 'string' ? req.reqId : null); writeJSON(P.status + '.pair', { code, until: pairing.until, reqId: pairing.reqId }) }
-    else if (req.type === 'remove') { forget(removeContact(req.name)); removeShare(req.name); changed() }
+    if (req.type === 'pair') {
+      const reqId = typeof req.reqId === 'string' ? req.reqId : null
+      let code
+      try { code = startPairing(req.code, reqId) } catch (e) { writeJSON(P.status + '.pair', { reqId, failed: e.message }); throw e }
+      writeJSON(P.status + '.pair', { code, until: pairing.until, reqId: pairing.reqId })
+    }
+    // The terminal that opened this pairing window was closed or stopped: close the window too.
+    // Only that request's window: a newer one (the app, another session) stays open.
+    else if (req.type === 'pair-cancel') { if (pairing && typeof req.reqId === 'string' && pairing.reqId === req.reqId) stopPairing('cancelled from the terminal') }
+    else if (req.type === 'remove') removeFriend(req.name)
     else if (req.type === 'rename') { renameContact(req.name, req.to); changed() }
     else if (req.type === 'add') { unban(req.key); swarm.joinPeer(b4a.from(req.key, 'hex')); changed() } else if (req.type === 'talk') startTalk(req.peer, req.objective, req.maxTurns, req.convId)
     else if (req.type === 'handoff') startHandoff(req)
     else if (req.type === 'ask') startAsk(req)
     else if (req.type === 'revoke') { revoke(req); changed() }
-    else if (req.type === 'answer') return answer(req.conv, req.text)
+    else if (req.type === 'answer') return answer(req.conv, req.text, typeof req.key === 'string' ? req.key : null, drop, req.at)
     else if (req.type === 'end') return endConv(req.conv)
   } catch (e) {
     log('request failed:', req.type, e.message)
@@ -1139,12 +1275,9 @@ function run (args, timeout = 20000) {
 }
 run(['--version']).then(r => { claudeInfo = { checked: true, ok: r.ok, version: r.out.split('\n')[0].slice(0, 60) }; if (!r.ok) log('Claude Code (`claude`) was not found on PATH; replies cannot be written'); writeStatus(); changed() })
 
-// Let the owner's own Claude Code sessions use Tincan (MCP). Only on a click in the app.
-const MCP_ARGS = ['mcp', 'add', '--scope', 'user', 'tincan', ...(process.env.TINCAN_HOME ? ['-e', 'TINCAN_HOME=' + HOME] : []), '--', process.execPath, path.join(here, 'mcp.js')]
-
 function state () {
-  const contacts = Object.entries(loadContacts()).map(([name, c]) => ({ name, key: c.key, online: live.has(c.key), rules: c.rules || '', memory: readMemory(c.key), memoryPrev: readPrevMemory(c.key), memoryUpdated: c.memoryUpdated || null, safety: c.safety || safetyCode(myKey, c.key) }))
-  return { me: { name: id.name, address: myKey, setup: !!id.setup }, claude: claudeInfo, contacts, convs: listConvs(), thinking: [...thinking], pairing: pairingActive() ? { until: pairing.until, code: pairing.code } : null, brief: readProfile(), sandbox: sandboxInfo }
+  const contacts = Object.entries(loadContacts()).map(([name, c]) => ({ name, key: c.key, online: isOnline(c.key), refused: !!c.refused, rules: c.rules || '', memory: readMemory(c.key), memoryPrev: readPrevMemory(c.key), memoryUpdated: c.memoryUpdated || null, safety: c.safety || safetyCode(myKey, c.key) }))
+  return { me: { name: id.name, address: myKey, setup: !!id.setup }, cli: CLI, claude: claudeInfo, contacts, convs: listConvs().map(c => c.status === 'waiting' ? { ...c, answerKey: answerKey(c) } : c), thinking: [...thinking], pairing: pairingActive() ? { until: pairing.until, code: pairing.code } : null, brief: readProfile(), sandbox: sandboxInfo }
 }
 
 // Can the worker box itself in on this Mac? If not, it refuses to review or answer, and the owner
@@ -1164,7 +1297,12 @@ function body (req) {
     // Bytes first, decoded once at the end: a character split across two chunks stays whole.
     const chunks = []; let size = 0
     req.on('data', d => { size += d.length; if (size > 1e6) { reject(new Error('too big')); req.destroy() } else chunks.push(d) })
-    req.on('end', () => { try { const s = Buffer.concat(chunks).toString('utf8'); resolve(s ? JSON.parse(s) : {}) } catch (e) { reject(e) } })
+    // Not JSON, or not an object: a plain "bad request", not the parser's message.
+    req.on('end', () => {
+      let v = {}
+      try { const s = Buffer.concat(chunks).toString('utf8'); if (s) v = JSON.parse(s) } catch { v = null }
+      if (v && typeof v === 'object' && !Array.isArray(v)) resolve(v); else reject(new Error('bad request'))
+    })
   })
 }
 
@@ -1177,7 +1315,8 @@ async function handleHttp (req, res) {
   if (!okHosts.has(req.headers.host)) return json(403, { error: 'bad host' })
   try {
     const url = new URL(req.url, 'http://x') // throws on some paths, e.g. "//"
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+    // HEAD like GET (node sends no body for it).
+    if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname === '/' || url.pathname === '/index.html')) {
       const html = fs.readFileSync(path.join(here, 'ui', 'index.html'), 'utf8')
       res.writeHead(200, { ...SEC, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" })
       return res.end(html)
@@ -1198,8 +1337,25 @@ async function handleHttp (req, res) {
     const b = await body(req)
     switch (url.pathname) {
       case '/api/talk': return json(200, { conv: startTalk(b.peer, b.objective) })
-      case '/api/answer': answer(b.conv, b.text); return json(200, { ok: true })
-      case '/api/end': endConv(b.conv); return json(200, { ok: true })
+      case '/api/answer': {
+        const conv = isId(b.conv) ? loadConv(b.conv) : null
+        if (!conv) return json(404, { error: 'No such conversation.' })
+        if (conv.status === 'closed') return json(409, { error: 'This conversation has ended; there is nothing to answer.' })
+        const key = answerKey(conv)
+        if (!key || (b.key != null && b.key !== key)) return json(409, { error: 'This question was already answered, or it has changed. Nothing was sent.' })
+        answer(conv.id, b.text, key); return json(200, { ok: true })
+      }
+      case '/api/end': {
+        const conv = isId(b.conv) ? loadConv(b.conv) : null
+        if (!conv) return json(404, { error: 'No such conversation.' })
+        if (conv.status === 'closed') return json(409, { error: 'This conversation has already ended.' })
+        endConv(conv.id); return json(200, { ok: true })
+      }
+      // The app showed these reports: they are read (like show in the plugin or the CLI).
+      case '/api/seen': {
+        for (const cid of (Array.isArray(b.convs) ? b.convs : []).slice(0, 500)) if (isId(cid)) markSeen(loadConv(cid))
+        return json(200, { ok: true })
+      }
       case '/api/pair': return json(200, { code: startPairing(b.code) })
       case '/api/pair/cancel': stopPairing('cancelled'); return json(200, { ok: true })
       case '/api/brief': writeText(P.profile, String(b.text || '')); changed(); return json(200, { ok: true })
@@ -1211,16 +1367,6 @@ async function handleHttp (req, res) {
         if (b.setup) id.setup = true
         writeJSON(P.identity, id); changed(); return json(200, { ok: true })
       }
-      case '/api/claude/status': {
-        const r = await run(['mcp', 'get', 'tincan'])
-        return json(200, { connected: r.ok, command: 'claude ' + MCP_ARGS.map(a => /[\s"']/.test(a) ? JSON.stringify(a) : a).join(' ') })
-      }
-      case '/api/claude/connect': {
-        await run(['mcp', 'remove', '--scope', 'user', 'tincan'])
-        const r = await run(MCP_ARGS)
-        if (!r.ok) return json(500, { error: 'Claude Code did not accept it. Is it installed?' })
-        log('connected to Claude Code (MCP)'); return json(200, { ok: true })
-      }
       case '/api/contact': {
         const c = findContact(b.name); if (!c) return json(404, { error: 'no contact' })
         if (typeof b.rules === 'string') updateContact(c.name, { rules: b.rules })
@@ -1230,7 +1376,7 @@ async function handleHttp (req, res) {
       }
       case '/api/contact/remove': {
         const c = findContact(b.name); if (!c) return json(404, { error: 'no contact' })
-        forget(removeContact(c.name)); removeShare(c.name); changed(); return json(200, { ok: true })
+        removeFriend(c.name); return json(200, { ok: true })
       }
       default: return json(404, { error: 'not found' })
     }
@@ -1273,6 +1419,8 @@ async function shutdown () {
   log('shutting down')
   const bye = () => { try { fs.rmSync(P.status, { force: true }) } catch {} ; process.exit(0) }
   setTimeout(bye, 5000).unref()
-  await swarm.destroy().catch(() => {}) // initialised before the first await, so always set here
+  // Agent runs (replies, reviews, answers) stop with the daemon instead of running on, orphaned;
+  // their steps run again at the next start.
+  await Promise.all([stopEngines(), swarm.destroy().catch(() => {})]) // swarm: initialised before the first await, so always set here
   bye()
 }

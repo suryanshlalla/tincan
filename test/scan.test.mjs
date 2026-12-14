@@ -704,8 +704,10 @@ test('findValue stays fast on a big text full of digits and separators', async (
   // over 20 seconds for 40 values.
   const text = '4 ٤ 4-4​'.repeat(500000)
   const values = Array.from({ length: 40 }, (_, i) => '4444' + String(i).padStart(4, '0') + 'zz')
-  const t0 = Date.now()
+  // CPU time, not the wall clock: the suite runs in parallel, and a busy machine is not slow code.
+  const t0 = process.cpuUsage()
   assert.equal(scanText(text, { neverShare: values }), null)
   assert.equal(findValue(text, [...values, '4444']), '4444')
-  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`)
+  const u = process.cpuUsage(t0); const ms = (u.user + u.system) / 1000
+  assert.ok(ms < 5000, `took ${ms.toFixed(0)} ms of CPU`)
 })

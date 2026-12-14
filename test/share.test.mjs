@@ -12,7 +12,7 @@ process.env.TINCAN_HOME = path.join(root, 'home')
 fs.mkdirSync(process.env.TINCAN_HOME, { recursive: true })
 after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-const { loadShares, sharesFor, removeShare, revokeFor, validateShareFolder, buildSnapshot, pruneSnapshots, expandHome } = await import('../lib/share.js')
+const { loadShares, sharesFor, removeShare, revokeFor, validateShareFolder, validShares, badShareText, buildSnapshot, pruneSnapshots, expandHome } = await import('../lib/share.js')
 const { P, writeJSON, renameContact, loadContacts, ensureDirs } = await import('../lib/store.js')
 ensureDirs()
 
@@ -140,6 +140,26 @@ test('folder checks: non-git, empty repo, home, Tincan data, credential folders,
   const v = await validateShareFolder('~/code/' + path.basename(ok.dir), { home: fakeHome })
   assert.equal(v.real, ok.dir)
   assert.equal(v.rel, '')
+})
+
+test('bad shares.json entries are named by number and skipped; the good ones are used (tester T1)', () => {
+  const ok = repo({ 'x.js': 'x\n' })
+  const plain = path.join(fakeHome, 'not-git'); fs.mkdirSync(plain, { recursive: true })
+  writeJSON(P.shares, { ben: [ok.dir, '~', plain, path.join(fakeHome, 'gone'), 'relative/dir'] })
+  try {
+    const { folders, bad } = validShares('ben', { home: fakeHome })
+    assert.deepEqual(folders, [ok.dir])
+    assert.deepEqual(bad.map(b => b.entry), [2, 3, 4, 5])
+    assert.match(bad[0].why, /^the home folder can't be shared/)
+    assert.match(bad[1].why, /not inside a git repository/)
+    assert.match(bad[2].why, /does not exist/)
+    assert.match(bad[3].why, /absolute path/)
+    // The text for the owner names entries by number, never a path (the home folder's least of all).
+    const text = badShareText(bad)
+    assert.match(text, /^entry 2 \(the home folder can't be shared; share a project folder\), entry 3 /)
+    assert.ok(!text.includes(fakeHome) && !text.includes('not-git'), text)
+    assert.deepEqual(validShares('nobody', { home: fakeHome }), { folders: [], bad: [] })
+  } finally { fs.rmSync(P.shares, { force: true }) }
 })
 
 test('a folder that git ignores has no committed files', async () => {

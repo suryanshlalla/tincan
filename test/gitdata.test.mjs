@@ -178,7 +178,7 @@ test('dialogs: files outside the project folder are shown by full path; a review
   fs.writeFileSync(path.join(r, 'x.js'), 'x\n'); git('add', '.'); git('commit', '-qm', 'one'); git('checkout', '-qb', 'feature')
   fs.writeFileSync(path.join(r, 'y.js'), 'y\n')
   const p = await A.prepareHandoff({ contact: 'ben', kind: 'review', repo: r, cwd: root })
-  assert.equal(p.head, `The changes on feature in ${tildePath(fs.realpathSync(r))} against main: 1 file(s), 1 KB.`)
+  assert.equal(p.head, `The changes on feature in ${tildePath(fs.realpathSync(r))} against main: 1 changed file(s), sent as one patch of 1 KB.`) // T10: the friend receives one patch file
 })
 
 test('accept refuses files with git data received by an older Tincan; the reviewer never runs on them', async () => {

@@ -99,6 +99,52 @@ test('never share: heading and label spellings are all recognised', () => {
   assert.deepEqual(neverShareValues('## May share\n- PIN: 4821\n'), [])
 })
 
+test('never share: setext headings (underlined with = or -) start and end sections like # and ##', () => {
+  const brief = 'My brief\n========\n\nMy agent must never share\n-------------------------\n- PIN: 4821\n- word "Falcon"\n\nMy agent may share\n------------------\n- Team: "Rockets"\n- Room: 9999\n'
+  assert.deepEqual(neverShareValues(brief).sort(), ['4821', 'Falcon'])
+  // The value under the setext heading never reaches the model; the "may share" one does.
+  const w = withheldBrief(brief)
+  assert.ok(!w.includes('Falcon') && !w.includes('4821'))
+  assert.match(w, /- word "\[withheld\]"/)
+  assert.ok(w.includes('Rockets') && w.includes('9999'))
+  assert.match(checkOutgoing('the word is falcon', neverShareValues(brief)), /never-share/)
+  // A level-1 (=) section keeps its - subheadings, and ends at the next = heading.
+  const v = neverShareValues('Never share\n===\nMoney\n-----\n- Bank account: 12345678\n\nOther\n=====\n- PIN: 9999\n')
+  assert.deepEqual(v, ['12345678'])
+  // With no blank line before it, the = heading is read as content: the section goes on.
+  assert.deepEqual(neverShareValues('Never share\n===\n- Bank account: 12345678\nOther\n=====\n- PIN: 9999\n').sort(), ['12345678', '9999'])
+  // A # section is never ended by a setext heading (fails closed); a # heading ends a setext section.
+  assert.deepEqual(neverShareValues('## Never share\n- PIN: 4821\n\nMay share\n---------\n- Team: "Rockets"\n').sort(), ['4821', 'Rockets'])
+  assert.deepEqual(neverShareValues('Never share\n-----------\n- PIN: 4821\n## May share\n- Team: "Rockets"\n'), ['4821'])
+  // Not headings: a rule after a blank line, and dashes under a list item. The section goes on.
+  assert.deepEqual(neverShareValues('## Never share\n- PIN: 4821\n\n---\n\n- Code: 7731\n').sort(), ['4821', '7731'])
+  assert.deepEqual(neverShareValues('## Never share\n- PIN: 4821\n---\n- Code: 7731\n').sort(), ['4821', '7731'])
+  // Text right above dashes inside a section is content, never the end of it (Fable judge, v0.8):
+  // a line of dashes must not make the rest of a never-share section shareable.
+  assert.deepEqual(neverShareValues('## Never share\nDoor code 7731\n----\n- Team: "Rockets"\n').sort(), ['7731', 'Rockets'])
+  const kept = (brief, want) => { const v = neverShareValues(brief); for (const x of want) assert.ok(v.includes(x), `${x} in ${JSON.stringify(brief)}`) }
+  kept('## Never share\nPasswords and codes:\n---\n- PIN: 4821\n- Wife: Priya\n', ['4821', 'Priya'])
+  kept('## Never share\n**Money**\n---\n- Salary: 90000\n', ['90000'])
+  kept('## Never share\nBank: HDFC 12345678\n---\nWife: Priya\nDoor code 7731\n', ['12345678', 'Priya', '7731'])
+  kept('Never share:\nBank: 12345678\n---\nWife: Priya\n', ['12345678', 'Priya'])
+  kept('# Never share\nBank: 12345678\n===\nWife: Priya\n', ['12345678', 'Priya'])
+  kept('## Never share\n- PIN: 4821\ncontinued\n---\n- Code: 7731\n', ['4821', '7731'])
+  kept('## Never share\n- PIN: 4821\n\nPasswords:\n-\n- Code: 7731\n', ['4821', '7731'])
+  // In a setext section, a setext heading directly under a value line is content too.
+  kept('Never share\n-----------\n- PIN: 4821\nWife: Priya\n-----\n- Code: 7731\n', ['4821', 'Priya', '7731'])
+  // After a blank line too, when its text holds a value or a colon (Fable re-check).
+  kept('Never share\n-----------\n- PIN: 4821\n\nWife: Priya\n----\n- Code: 7731\n', ['4821', 'Priya', '7731'])
+  kept('Never share\n===========\n- PIN: 4821\n\nDoor code 7731\n====\nAlarm 5512\n', ['4821', '7731', '5512'])
+  // A label section is not ended by a setext heading, whatever heading style came before it.
+  kept('About me\n========\nI am X.\n\nNever share:\n- PIN: 4821\n\nFamily\n------\n- Wife: Priya\n', ['4821', 'Priya'])
+  kept('---\ntitle: brief\n---\nNever share:\n- PIN: 4821\n\nFamily\n------\n- Wife: Priya\n', ['4821', 'Priya'])
+  // Any line break counts: CR alone, U+2028, U+0085.
+  kept('## Never share\rCodes:\r---\r- PIN: 4821\r', ['4821'])
+  kept('## Never share\u2028- PIN: 4821', ['4821'])
+  kept('## Never share\u0085- PIN: 4821', ['4821'])
+  assert.equal(briefCheck('Never share\n===========\n- PIN: 4821\n').hasSection, true)
+})
+
 test('never share: short colon values like "PIN: 4821" are extracted; filler words are not', () => {
   const v = neverShareValues('## Never share\n- PIN: 4821\n- Code: 77\n- Wife: Priya\n- **Pet:** Rex\n1. Room: 12B\n- Kids: none\n- Kids: no\n- Initials: JK\n')
   for (const x of ['4821', '77', 'Priya', 'Rex', '12B']) assert.ok(v.includes(x), x)

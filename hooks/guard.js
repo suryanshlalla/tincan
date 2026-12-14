@@ -25,12 +25,15 @@ import { pathToFileURL } from 'node:url'
 
 const FOLD = process.platform === 'darwin' || process.platform === 'win32' // case-insensitive disks
 const fold = (p) => FOLD ? p.toLowerCase() : p
-const TAIL = ' Use Tincan\'s own tools instead; anything that adds trust asks the user in Tincan\'s dialog. If the user really wants this, they can run it in their own terminal, outside Claude Code (people working on Tincan itself can set TINCAN_GUARD=dev in their own shell).'
+// cli: Tincan's `tincan` command for the user's own terminal (its folder's bin/tincan; the plugin's
+// copy is only on Claude Code's PATH), with ~ for the home folder.
+const TAIL = (cli = '~/.tincan/bin/tincan') => ` Use Tincan's own tools instead; anything that adds trust asks the user in Tincan's dialog. If the user really wants this, they can run it in their own terminal, outside Claude Code (Tincan's command there is ${cli}; people working on Tincan itself can set TINCAN_GUARD=dev in their own shell).`
 const WHY = {
   home: 'Tincan\'s guard: Tincan\'s data folder holds this machine\'s secret key, friends and "always" rules, and text from friends\' agents; it is used only through Tincan.',
   shell: 'Tincan\'s guard: shell commands that name Tincan are not run from inside Claude Code, except a single read-only call such as `tincan status`.',
   disguise: 'Tincan\'s guard: a folder named by a pattern or a variable could be Tincan\'s; name folders plainly.',
-  plugin: 'Tincan\'s guard: Claude Code\'s settings and plugin list, and Tincan\'s plugin, are not changed from inside Claude Code.'
+  plugin: 'Tincan\'s guard: Claude Code\'s settings and plugin list, and Tincan\'s plugin, are not changed from inside Claude Code.',
+  command: 'Tincan\'s guard: a hook, status line, helper or MCP server command in Claude Code\'s settings or an MCP config runs later like a shell command, and this one would be refused as one.'
 }
 // The brief and the shares file: the user edits them through Claude on purpose (/tincan:brief,
 // /tincan:share). Reading is fine; writing asks the user.
@@ -39,7 +42,12 @@ const ASK = {
   'shares.json': 'Tincan: Claude wants to change which folders friends\' agents may ask about. Allow only if you asked for this change yourself.'
 }
 // Read-only calls, and the two that only take away (stop the agent, remove the login item).
-const SAFE_CLI = /^ *tincan( +(status|contacts|inbox|list|show|whoami|stats|app|help|--help|-h|version|--version|stop|uninstall)( +[A-Za-z0-9_.:@/+-]+)?)? *$/
+// Every one is a command of cli.js (test/guard.test.mjs checks).
+export const SAFE_COMMANDS = ['status', 'contacts', 'inbox', 'list', 'show', 'whoami', 'stats', 'app', 'help', '--help', '-h', 'version', '--version', '-v', 'stop', 'uninstall']
+const SAFE_CLI = new RegExp(`^ *tincan( +(${SAFE_COMMANDS.join('|')})( +[A-Za-z0-9_.:@/+-]+)?)? *$`)
+// Installing and updating Tincan itself (the website's setup steps), exactly as written there.
+// Taking it away (uninstall, disable, remove) stays refused.
+const SAFE_PLUGIN = /^ *claude +plugin +(marketplace +add +suryanshlalla\/tincan|install +tincan@tincan|update +tincan@tincan) *$/
 const READ_ONLY_TOOLS = new Set(['cat', 'head', 'tail', 'less', 'jq', 'grep', 'egrep', 'rg', 'wc', 'ls', 'stat', 'file', 'diff', 'cmp', 'cd', 'pushd'])
 const READ_ONLY_GIT = new Set(['diff', 'log', 'show', 'status', 'blame'])
 // Text that means Claude Code's plugin list, hook switches or login items: plain reads only.
@@ -76,7 +84,9 @@ export function roots (env = process.env, home = os.homedir()) {
     const checkout = !configs.some(c => inside(real(pr), path.join(c, 'plugins')))
     if (!(checkout && env.TINCAN_GUARD === 'dev')) code.push(...both(pr))
   }
-  return { home, homes: [...new Set(homes)], configs, code, dev: env.TINCAN_GUARD === 'dev' }
+  const cli = path.join(th || path.join(home, '.tincan'), 'bin', 'tincan')
+  const shown = cli.startsWith(home + path.sep) ? '~' + cli.slice(home.length) : cli
+  return { home, homes: [...new Set(homes)], configs, code, dev: env.TINCAN_GUARD === 'dev', cli: /^[\w~./-]+$/.test(shown) ? shown : `'${cli.replace(/'/g, "'\\''")}'` }
 }
 
 // Tincan's plugin: CLAUDE_PLUGIN_ROOT, and any copy Claude Code keeps of it (plugins/cache/*/tincan*,
@@ -292,7 +302,7 @@ export function checkBash (command, R, cwd) {
     if (w[0].split('/').pop() === 'claude' && (w.includes('plugin') || w.includes('plugins')) && w.some(x => ['disable', 'uninstall', 'remove', 'rm'].includes(x))) return WHY.plugin
   }
   // Anything else that says tincan, unless it is one safe tincan call with plain arguments.
-  if (!R.dev && text.includes('tincan') && !(SAFE_CLI.test(command.trim()) && !/[;&|<>`$()\n]/.test(command))) return WHY.shell
+  if (!R.dev && text.includes('tincan') && !((SAFE_CLI.test(command.trim()) || SAFE_PLUGIN.test(command.trim())) && !/[;&|<>`$()\n]/.test(command))) return WHY.shell
   // In a Tincan checkout: a JavaScript runner and one of Tincan's entry points or modules, anywhere.
   if (!R.dev && ((RUNNER.test(text) && (MODULE.test(text) || /\s\.(\s|$)/.test(text))) || /(^|[\s;&|(])\.\/(cli|mcp|daemon)\.js/.test(text)) && inCheckout(cwd)) return WHY.shell
   return null
@@ -326,7 +336,7 @@ function settingsAfter (tool, ti, before) {
 }
 // Any Claude Code settings file (user, project, local, managed) can turn Tincan off for this
 // session, so each one is judged by its result.
-function settingsEdit (tool, ti, file) {
+function settingsEdit (tool, ti, file, R, cwd) {
   let before = ''
   try { before = fs.readFileSync(file, 'utf8') } catch {}
   const afterText = settingsAfter(tool, ti, before)
@@ -338,12 +348,39 @@ function settingsEdit (tool, ti, file) {
   if (ENV_KEYS.some(k => !same(obj(was.env)[k], obj(now.env)[k]))) return WHY.plugin
   const a = obj(was.enabledPlugins); const b = obj(now.enabledPlugins)
   for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (/^tincan@/i.test(k) && b[k] !== true && !same(a[k], b[k])) return WHY.plugin
+  return newCommands(was, now, R, cwd)
+}
+
+// Strings Claude Code runs as commands later, outside this guard: hook commands, the status line,
+// helper commands, and MCP servers (command and args, as one line). Anywhere in the file, at any depth.
+const HELPERS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper']
+function commands (x, out = new Set(), depth = 0) {
+  if (!x || typeof x !== 'object' || depth > 32) return out
+  if (typeof x.command === 'string') out.add([x.command, ...(Array.isArray(x.args) ? x.args.filter(a => typeof a === 'string') : [])].join(' '))
+  if (depth === 0) for (const k of HELPERS) if (typeof x[k] === 'string') out.add(x[k])
+  for (const v of Object.values(x)) commands(v, out, depth + 1)
+  return out
+}
+// Each command that is new or changed must pass the same rule as a Bash call (a hook running
+// `tincan pair X` next session would go around the dialogs).
+function newCommands (was, now, R, cwd) {
+  const old = commands(was)
+  for (const c of commands(now)) if (!old.has(c) && checkBash(c, R, cwd)) return WHY.command
   return null
+}
+// .mcp.json (a project's MCP servers) and ~/.claude.json (the user's): judged by their commands.
+const isMcpConfig = (p) => [p, real(p)].some(f => ['.mcp.json', '.claude.json'].includes(path.basename(f).toLowerCase()))
+function mcpEdit (tool, ti, file, R, cwd) {
+  let before = ''
+  try { before = fs.readFileSync(file, 'utf8') } catch {}
+  const afterText = settingsAfter(tool, ti, before)
+  const now = afterText === null ? undefined : parse(afterText)
+  return now && typeof now === 'object' ? newCommands(obj(parse(before)), now, R, cwd) : null
 }
 
 // ---------- the decision ----------
 
-const deny = (reason) => ({ decision: 'deny', reason: reason + TAIL })
+const deny = (reason, R) => ({ decision: 'deny', reason: reason + TAIL(R?.cli) })
 
 // null (no opinion: the normal permission rules apply) or { decision: 'deny' | 'ask', reason }.
 export function decide (input, env = process.env, home = os.homedir()) {
@@ -352,42 +389,44 @@ export function decide (input, env = process.env, home = os.homedir()) {
   if (typeof tool !== 'string' || !ti || typeof ti !== 'object') return null
   const cwd = typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : process.cwd()
   const R = roots(env, home)
-  if (tool === 'Bash') { const why = checkBash(ti.command, R, cwd); return why ? deny(why) : null }
+  const no = (why) => deny(why, R)
+  if (tool === 'Bash') { const why = checkBash(ti.command, R, cwd); return why ? no(why) : null }
   if (tool === 'Read') {
     const c = classify(ti.file_path, cwd, R)
-    return c && c.kind !== 'index' && !(c.kind === 'home' && c.file) ? deny(c.kind === 'home' ? WHY.home : WHY.plugin) : null
+    return c && c.kind !== 'index' && !(c.kind === 'home' && c.file) ? no(c.kind === 'home' ? WHY.home : WHY.plugin) : null
   }
   if (tool === 'Grep' || tool === 'Glob') {
     const root = typeof ti.path === 'string' && ti.path ? ti.path : cwd
     const c = classify(root, cwd, R)
-    if (c && c.kind !== 'index') return deny(c.kind === 'home' ? WHY.home : WHY.plugin)
+    if (c && c.kind !== 'index') return no(c.kind === 'home' ? WHY.home : WHY.plugin)
     const abs = path.resolve(cwd, expandHome(root, home))
     const bases = [...new Set([abs, real(abs)])]
     // A search that walks a folder holding Tincan's: Grep always does, Glob with **.
     const holds = bases.some(b => R.homes.some(h => inside(h, b)))
-    if (tool === 'Grep' && holds) return deny(WHY.home)
+    if (tool === 'Grep' && holds) return no(WHY.home)
     const glob = expandHome(String((tool === 'Glob' ? ti.pattern : ti.glob) ?? ''), home)
     if (!glob) return null
-    if (glob.toLowerCase().includes('tincan')) return deny(WHY.home)
+    if (glob.toLowerCase().includes('tincan')) return no(WHY.home)
     const lb = bases.map(b => b.toLowerCase())
-    if (reaches(glob.toLowerCase(), lb, lb, parentsOf(R))) return deny(WHY.disguise)
+    if (reaches(glob.toLowerCase(), lb, lb, parentsOf(R))) return no(WHY.disguise)
     const full = path.isAbsolute(glob) ? glob : path.join(abs, glob)
     const lit = classify(full.replace(/[*?[{].*$/, '') || '/', cwd, R)
-    if (lit && lit.kind !== 'index') return deny(WHY.home)
-    if (glob.includes('**') && holds) return deny(WHY.home)
+    if (lit && lit.kind !== 'index') return no(WHY.home)
+    if (glob.includes('**') && holds) return no(WHY.home)
     return null
   }
   if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool)) {
     const file = ti.file_path ?? ti.notebook_path
     if (typeof file !== 'string' || !file) return null
     const c = classify(file, cwd, R)
-    if (c?.kind === 'home') return c.file && tool !== 'NotebookEdit' ? { decision: 'ask', reason: ASK[c.file] } : deny(WHY.home)
-    if (c) return deny(WHY.plugin)
+    if (c?.kind === 'home') return c.file && tool !== 'NotebookEdit' ? { decision: 'ask', reason: ASK[c.file] } : no(WHY.home)
+    if (c) return no(WHY.plugin)
     const abs = path.resolve(cwd, expandHome(file, home))
     // The developer switch is set by a person, never by the agent in a shell or settings file.
     const startup = path.basename(abs).startsWith('.') || inside(abs, path.join(home, '.config')) || fold(path.dirname(abs)) === fold(home)
-    if (startup && /tincan_guard/i.test(JSON.stringify(ti))) return deny(WHY.plugin)
-    if (tool !== 'NotebookEdit' && isSettings(abs, R)) { const why = settingsEdit(tool, ti, real(abs)); if (why) return deny(why) }
+    if (startup && /tincan_guard/i.test(JSON.stringify(ti))) return no(WHY.plugin)
+    if (tool !== 'NotebookEdit' && isSettings(abs, R)) { const why = settingsEdit(tool, ti, real(abs), R, cwd); if (why) return no(why) }
+    if (tool !== 'NotebookEdit' && isMcpConfig(abs)) { const why = mcpEdit(tool, ti, real(abs), R, cwd); if (why) return no(why) }
   }
   return null
 }

@@ -10,20 +10,22 @@ Your friend needs the same. Tincan works between two Claude Code users only.
 
 ## 1. Install the plugin
 
-In Claude Code:
+In a terminal:
+
+```
+claude plugin marketplace add suryanshlalla/tincan
+claude plugin install tincan@tincan
+```
+
+Or, inside Claude Code:
 
 ```
 /plugin install tincan --marketplace suryanshlalla/tincan
 ```
 
-If your Claude Code does not know `--marketplace`, use two commands:
+If your Claude Code does not know `--marketplace`, use `/plugin marketplace add suryanshlalla/tincan`, then `/plugin install tincan@tincan`.
 
-```
-/plugin marketplace add suryanshlalla/tincan
-/plugin install tincan@tincan
-```
-
-Restart Claude Code. It downloads Tincan's three small dependencies itself.
+Then run `/reload-plugins` in Claude Code (or restart it). Claude Code downloads Tincan's three small dependencies itself.
 
 If the install fails with a GitHub SSH error, quit Claude Code, run `export CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` in that terminal, start Claude Code there, and try again.
 
@@ -48,17 +50,38 @@ Ask Claude Code, in any session: "ask Ben's agent on Tincan which Python version
 - `/tincan:ask` asks a friend's code a question. It is answered from folders your friend shares with you, with file and line.
 - `/tincan:share` picks the folders a friend's agent may answer questions from. Folders must be inside a git repository; only committed files are used. The list lives in `~/.tincan/shares.json`.
 - `/tincan:review` sends your branch for review. `/tincan:send` hands over files. Each handoff, and each question about your code, asks you yes, always or no, until you answer always for that friend and kind (files, review or ask).
-- To take back "always" or a share: ask Claude to revoke it, or run `tincan revoke <name> [ask|review|files|share|all]`. `contacts` shows what is set to always.
+- To take back "always" or a share: ask Claude to revoke it, or run `~/.tincan/bin/tincan revoke <name> [ask|review|files|share|all]` in a terminal. `contacts` shows what is set to always.
 - `/tincan:open` opens the local app in your browser.
 - `/tincan:always-on` (macOS) keeps Tincan reachable from login, even before you open Claude Code.
 
-Read-only `tincan` commands (`tincan status`, `tincan contacts`), `tincan stop` and `tincan uninstall` work in Claude Code's shell while the plugin is enabled. Tincan's guard refuses the others there; run them in your own terminal.
-
 If a friend can't reach you, ask Claude for the Tincan status. The network line says whether this machine is reachable, behind a normal NAT, behind a strict NAT, or offline. `contacts` shows when each friend was last seen and which Tincan version they run.
+
+## The tincan command
+
+Some steps need you, typing in your own terminal: for example when Claude Code can't show Tincan's confirmation dialog, or to turn on always-on. Tincan keeps its command at `~/.tincan/bin/tincan` (in `$TINCAN_HOME/bin` if you set `TINCAN_HOME`). It is written when Tincan's agent starts and follows plugin updates. Run it with its full path, for example:
+
+```
+~/.tincan/bin/tincan inbox
+~/.tincan/bin/tincan pair
+```
+
+To type just `tincan`, add it to your PATH once. Either link it into a folder that is already on your PATH:
+
+```
+ln -s ~/.tincan/bin/tincan /usr/local/bin/tincan
+```
+
+(if that folder is missing or not yours, use `~/.local/bin` when it is on your PATH), or add Tincan's folder to your PATH in `~/.zshrc` (or `~/.bashrc`), then open a new terminal:
+
+```
+export PATH="$HOME/.tincan/bin:$PATH"
+```
+
+`~/.tincan/bin/tincan help` lists every command. Inside Claude Code, the plugin puts its own `tincan` on Claude's shell PATH, where read-only commands (`tincan status`, `tincan contacts`, `tincan inbox`), `tincan stop` and `tincan uninstall` work. Tincan's guard refuses the others there, because they need your own yes: run them in your own terminal.
 
 ## Updating
 
-Run `/plugin update tincan@tincan`, then restart Claude Code. Your contacts, brief and conversations stay in `~/.tincan`.
+Inside Claude Code, run `/plugin update tincan`; or in a terminal, `claude plugin update tincan@tincan`. Then run `/reload-plugins` (or restart Claude Code) to load the new version. The new version replaces the agent the old one started. Your contacts, brief and conversations stay in `~/.tincan`.
 
 ## Uninstalling
 
@@ -66,4 +89,5 @@ Run `/plugin update tincan@tincan`, then restart Claude Code. Your contacts, bri
 2. Ask Claude to run `tincan stop`.
 3. Run `/plugin uninstall tincan@tincan`.
 4. Quit Claude Code. An open session would start the agent again.
-5. To delete your identity, contacts and conversations too, delete the `~/.tincan` folder.
+5. If you linked the tincan command into your PATH, remove that link (`rm /usr/local/bin/tincan`) or the PATH line.
+6. To delete your identity, contacts and conversations too, delete the `~/.tincan` folder.

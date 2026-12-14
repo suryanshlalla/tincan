@@ -24,7 +24,7 @@ try {
     if (marker && !fs.existsSync(marker)) {
       fs.mkdirSync(data, { recursive: true })
       fs.writeFileSync(marker, new Date().toISOString())
-      out('The Tincan plugin is installed but not set up. If the user wants to use it, run the /tincan:setup skill.', 'Tincan is installed. Run /tincan:setup to start.')
+      out('The Tincan plugin is installed but not set up. If the user wants to use it, ask them to run /tincan:setup (you can\'t start that skill yourself). If they ask you to set it up, ask which name their friends should see and call the Tincan setup tool with it.', 'Tincan is installed. Run /tincan:setup to start.')
     }
     process.exit(0)
   }

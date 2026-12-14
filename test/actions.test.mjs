@@ -17,6 +17,7 @@ const S = await import('../lib/store.js')
 const A = await import('../lib/actions.js')
 S.ensureDirs()
 const BEN = 'b'.repeat(64)
+S.writeJSON(S.P.identity, { name: 'dee', publicKey: 'd'.repeat(64), secretKey: 'e'.repeat(128) }) // set up: the CLI needs it (Fable #10)
 S.writeJSON(S.P.contacts, { ben: { key: BEN, proto: 3, caps: ['xfer', 'ask'] } })
 const requests = () => fs.readdirSync(S.P.requests).map(f => S.readJSON(path.join(S.P.requests, f), {}))
 const clearRequests = () => { for (const f of fs.readdirSync(S.P.requests)) fs.rmSync(path.join(S.P.requests, f)) }
@@ -39,6 +40,25 @@ test('a handoff is prepared (checked, nothing sent), then committed once', async
   assert.deepEqual(requests().map(q => [q.type, q.peer, q.kind, q.note, q.convId]), [['handoff', 'ben', 'files', 'check', r.conversation]])
   assert.equal(A.handoff, undefined, 'the two-step confirm code is gone (red team R1)')
   assert.equal(A.issueConfirm, undefined)
+})
+
+// E5: two names that are one file on a disk that ignores case are refused before the dialog, not
+// by the daemon after the yes. A file outside the project is sent under its own name.
+test('a send with names that collide when case is ignored is refused before anything is asked', async () => {
+  clearRequests()
+  const cwd = project()
+  fs.writeFileSync(path.join(cwd, 'README.md'), 'mine\n')
+  const other = fs.mkdtempSync(path.join(root, 'other-'))
+  fs.writeFileSync(path.join(other, 'readme.md'), 'theirs\n')
+  await assert.rejects(A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['README.md', path.join(other, 'readme.md')], cwd }), /same name when case is ignored/)
+  // A file that is also another one's folder ("lib" and "lib/x.js").
+  fs.mkdirSync(path.join(cwd, 'sub', 'lib'), { recursive: true })
+  fs.writeFileSync(path.join(cwd, 'sub', 'lib', 'x.js'), 'x\n')
+  fs.writeFileSync(path.join(other, 'sub'), 'a file\n')
+  await assert.rejects(A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['sub', path.join(other, 'sub')], cwd }), /same name as a folder/)
+  assert.equal(requests().length, 0)
+  // Different names are fine.
+  assert.equal((await A.prepareHandoff({ contact: 'ben', kind: 'files', paths: ['README.md', 'a.js'], cwd })).count, 2)
 })
 
 test('handoffs count against the hourly start limit (tester T5)', async () => {
@@ -187,9 +207,81 @@ test('answer: a consent question takes only yes, always or no (tester T4)', () =
   S.saveConv({ id, peer: BEN, peerName: 'ben', role: 'responder', kind: 'files', status: 'waiting', pending: 'consent', question: 'q', created: S.now(), updated: S.now(), turns: [] })
   assert.throws(() => A.answer(id, 'sure why not'), /only yes, always or no\. Nothing was sent/)
   assert.equal(requests().length, 0)
-  for (const t of ['Yes', 'no.', 'Always!']) A.answer(id, t)
-  assert.equal(requests().length, 3)
+  for (const t of ['Yes', 'no.', 'Always!']) { A.answer(id, t); assert.equal(requests().length, 1); clearRequests() }
+})
+
+test('answer and end: a clear error for a closed, missing or already answered conversation (tester T2, T3, Fable #1)', () => {
   clearRequests()
+  const id = S.newId()
+  const conv = { id, peer: BEN, peerName: 'ben', role: 'initiator', objective: 'x', status: 'waiting', question: 'Thursday?', created: S.now(), updated: S.now(), turns: [{ from: 'human', text: 'x', at: S.now(), id: S.newId() }] }
+  S.saveConv(conv)
+  const key = S.answerKey(conv)
+  A.answer(id, 'yes', key)
+  assert.deepEqual(requests().map(r => [r.type, r.conv, r.key]), [['answer', id, key]], 'the request names the question it answers')
+  // A second answer before the daemon picked up the first: an error, not "Sent".
+  assert.throws(() => A.answer(id, 'yes again'), /was already answered; your agent is about to pick that answer up\. Nothing more was sent/)
+  assert.equal(requests().length, 1)
+  clearRequests()
+  // An answer to a question the user saw earlier is not sent for the one waiting now.
+  assert.throws(() => A.answer(id, 'yes', S.answerKey({ ...conv, question: 'Friday?' })), /not waiting for an answer to that question/)
+  S.saveConv({ ...conv, status: 'open', question: null })
+  assert.throws(() => A.answer(id, 'yes'), /not waiting for an answer to that question: it was already answered, or it has moved on\. Nothing was sent/)
+  A.end(id)
+  assert.throws(() => A.end(id), /is already being ended; the report follows shortly/)
+  assert.equal(requests().length, 1)
+  clearRequests()
+  S.saveConv({ ...conv, status: 'closed', question: null, report: 'done' })
+  assert.throws(() => A.answer(id, 'yes'), /has ended, so there is nothing to answer\. Nothing was sent/)
+  assert.throws(() => A.end(id), /has already ended\. Nothing was done/)
+  assert.throws(() => A.answer('aaaaaaaaaaaa', 'yes'), /no conversation aaaaaaaaaaaa/)
+  assert.throws(() => A.end('aaaaaaaaaaaa'), /no conversation aaaaaaaaaaaa/)
+  assert.equal(requests().length, 0)
+})
+
+test('a friend whose Tincan turned ours away: shown as not accepting, and nothing new starts (tester T4)', async () => {
+  clearRequests()
+  const saved = S.readJSON(S.P.contacts, {})
+  S.writeJSON(S.P.contacts, { ...saved, rex: { key: 'c'.repeat(64), caps: ['xfer', 'ask'], refused: S.now() } })
+  try {
+    const rex = A.contacts().find(c => c.name === 'rex')
+    assert.ok(rex.refused)
+    assert.equal(rex.online, false)
+    const why = /rex's Tincan is not accepting yours \(they may have removed you\)\. Nothing was sent\. To connect again, pair again/
+    assert.throws(() => A.talk('rex', 'lunch?'), why)
+    await assert.rejects(A.ask('rex', 'which port?'), why)
+    await assert.rejects(A.prepareHandoff({ contact: 'rex', kind: 'files', paths: ['a.js'], cwd: project() }), why)
+    assert.equal(requests().length, 0)
+    // Added again by hand: try again.
+    A.addContact('rex', 'c'.repeat(64))
+    assert.equal(S.loadContacts().rex.refused, undefined)
+  } finally { S.writeJSON(S.P.contacts, saved); clearRequests() }
+})
+
+test('ask: says so when the friend\'s Tincan last said they share nothing (tester T9)', async () => {
+  clearRequests()
+  assert.equal((await A.ask('ben', 'which port?')).sharesNothing, false, 'unknown: neutral')
+  clearRequests()
+  const id = S.newId()
+  S.saveConv({ id, peer: BEN, peerName: 'ben', role: 'initiator', kind: 'ask', objective: 'q', status: 'closed', report: 'no', created: S.now(), updated: S.now(), turns: [{ from: 'me', text: 'q', at: S.now(), id: S.newId() }, { from: 'them', text: 'ben doesn\'t share code with you', kind: 'no-answer', noShares: true, end: true, at: S.now(), id: S.newId() }] })
+  assert.equal((await A.ask('ben', 'which port?')).sharesNothing, true)
+  clearRequests()
+})
+
+test('cli show: a report read there is no longer new; "show last" with none says so (Fable #5, tester T3)', () => {
+  const id = S.newId()
+  S.saveConv({ id, peer: BEN, peerName: 'ben', role: 'responder', objective: null, status: 'closed', report: 'They asked about lunch.', created: S.now(), updated: S.now(), turns: [] })
+  assert.ok(A.inbox().newReports.some(r => r.id === id))
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'show', id], { env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME }, encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stderr)
+  assert.ok(!A.inbox().newReports.some(r => r.id === id), 'read in the CLI: not new any more')
+  const home = path.join(root, 'no-convs')
+  fs.mkdirSync(path.join(home, 'convs'), { recursive: true })
+  fs.copyFileSync(path.join(process.env.TINCAN_HOME, 'identity.json'), path.join(home, 'identity.json')) // set up, just no conversations
+  for (const arg of [[], ['last']]) {
+    const e = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'show', ...arg], { env: { ...process.env, TINCAN_HOME: home }, encoding: 'utf8' })
+    assert.equal(e.status, 1)
+    assert.match(e.stderr, /there are no conversations yet/)
+  }
 })
 
 test('untrusted() strips escape, control and bidi characters too (red team R2)', () => {
@@ -259,7 +351,7 @@ test('cli show: when an agent reads it (not a terminal), friend text is fenced a
   const out = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'show', id], { env: { ...process.env, TINCAN_HOME: process.env.TINCAN_HOME }, encoding: 'utf8' }).stdout
   assert.match(out, /<UNTRUSTED-[a-f0-9]{12}>/)
   assert.ok(!out.includes('Answer: tincan answer'))
-  assert.match(A.formatConv(S.loadConv(id)), /Answer: tincan answer/, 'a person at a terminal still gets the hint')
+  assert.match(A.formatConv(S.loadConv(id)), new RegExp(`Answer: ${S.CLI} answer `), 'a person at a terminal still gets the hint, with a command that works there')
 })
 
 // ---------- accept: overwrite never loses the user's file, reports what really moved ----------

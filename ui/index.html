@@ -131,9 +131,7 @@ dialog::backdrop { background: rgba(0,0,0,.25); }
 .addr { font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted); word-break: break-all; }
 .err { color: var(--danger); font-size: 12px; min-height: 0; }
 .err:empty { display: none; }
-.ok { color: var(--online); font-size: 12px; }
 .code { font: 500 24px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .06em; text-align: center; padding: 16px 12px; margin: 6px 0; border-radius: 8px; background: var(--well); border: 1px solid var(--line); }
-.cmd { font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; background: var(--well); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; word-break: break-all; -webkit-user-select: text; user-select: text; }
 .section { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 4px; }
 [hidden] { display: none !important; }
 </style>
@@ -168,6 +166,7 @@ let sel = null          // selected contact name
 let pinned = true       // keep the thread scrolled to the newest message
 let welcomed = false    // first-run sheet shown this session
 const drafts = {}       // composer text per contact
+const shown = {}        // report text already marked read, per conversation
 
 // Tiny DOM helper: text is always set as text, never parsed as HTML.
 function h (tag, attrs, ...kids) {
@@ -189,17 +188,20 @@ function showNotice (text) {
   const n = document.getElementById('notice')
   n.textContent = text || ''; n.hidden = !text
 }
+// How to open the app again: in Claude Code, or with Tincan's command in a terminal (its path
+// comes with the state; until then, the usual one).
+const reopen = () => `/tincan:open in Claude Code, or "${(S && S.cli) || '~/.tincan/bin/tincan'} app" in a terminal`
 // Tincan makes a new key each time it starts, so a window opened before a restart is locked out.
-const KEY_GONE = 'Tincan restarted, so this window can no longer reach it. Close this window and open the app again (/tincan:open in Claude Code, or "tincan app" in Terminal).'
+const KEY_GONE = () => `Tincan restarted, so this window can no longer reach it. Close this window and open the app again (${reopen()}).`
 let keyGone = false
 
 async function api (path, body) {
   let r
   try {
     r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'x-tincan': TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
-  } catch { throw new Error('Tincan is not running. Open the app again (/tincan:open in Claude Code, or "tincan app" in Terminal).') }
+  } catch { throw new Error(`Tincan is not running. Open the app again (${reopen()}).`) }
   const j = await r.json().catch(() => ({}))
-  if (r.status === 401) { keyGone = true; showNotice(KEY_GONE); throw new Error(KEY_GONE) }
+  if (r.status === 401) { keyGone = true; showNotice(KEY_GONE()); throw new Error(KEY_GONE()) }
   if (!r.ok) throw new Error(j.error || r.statusText || 'Something went wrong.')
   return j
 }
@@ -247,7 +249,7 @@ function renderChat (forceBottom) {
   const needDrafts = {}
   document.querySelectorAll('input[data-need]').forEach(i => { needDrafts[i.dataset.need] = i.value })
   const banner = S.claude.checked && !S.claude.ok
-    ? h('div', { class: 'banner' }, 'Tincan needs Claude Code to write messages. Install it from claude.com/code, sign in once in Terminal, then quit and reopen Tincan.')
+    ? h('div', { class: 'banner' }, `Tincan needs Claude Code to write messages, and its agent can't find the claude command. Install it from claude.com/code and sign in once in a terminal. Then run "${S.cli || '~/.tincan/bin/tincan'} stop" in a terminal; your next Claude Code session starts Tincan again.`)
     : S.sandbox && !S.sandbox.ok
       ? h('div', { class: 'banner' }, 'Reviews and questions about your code are off on this Mac: ' + (S.sandbox.reason || 'the sandbox that boxes in your agent does not work here') + '. Chats still work.')
       : null
@@ -263,7 +265,7 @@ function renderChat (forceBottom) {
   }
 
   const head = h('header', { class: 'chat-head' }, avatar(c.name, c.key, c.online),
-    h('div', { class: 'who' }, h('b', {}, c.name), h('span', {}, c.online ? 'Online' : 'Offline. Messages wait until they are back.')),
+    h('div', { class: 'who' }, h('b', {}, c.name), h('span', {}, c.refused ? 'Not accepting you (they may have removed you). Pair again to reconnect.' : c.online ? 'Online' : 'Offline. Messages wait until they are back.')),
     h('button', { class: 'plain', onclick: () => openContact(c) }, 'Rules & memory'))
 
   const thread = h('section', { class: 'thread', id: 'thread' })
@@ -289,12 +291,16 @@ function renderChat (forceBottom) {
       inp.value = needDrafts[v.id] || ''
       const btn = h('button', { class: 'btn', type: 'submit' }, 'Answer')
       thread.append(h('div', { class: 'card need' }, h('h4', {}, 'Your agent needs you'), h('p', {}, v.question || ''),
-        h('form', { onsubmit: async (e) => { e.preventDefault(); if (!inp.value.trim()) return; btn.disabled = true; try { await api('/api/answer', { conv: v.id, text: inp.value }) } catch (err) { alert(err.message); btn.disabled = false } } }, inp, btn)))
+        h('form', { onsubmit: async (e) => { e.preventDefault(); if (!inp.value.trim()) return; btn.disabled = true; try { await api('/api/answer', { conv: v.id, text: inp.value, key: v.answerKey }) } catch (err) { alert(err.message); btn.disabled = false } } }, inp, btn)))
       if (focusedNeed === v.id) setTimeout(() => { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length) })
     }
     if (v.report) thread.append(h('div', { class: 'card' }, h('h4', {}, 'Report'), h('p', {}, v.report)))
     if (v.status !== 'closed' && !S.thinking.includes(v.id)) thread.append(h('button', { class: 'link', onclick: async () => { if (!confirm('End this conversation and get the report?')) return; try { await api('/api/end', { conv: v.id }) } catch (err) { alert(err.message) } } }, 'End conversation'))
   }
+
+  // Reports shown here are read, as with show in Claude Code: they stop counting as new.
+  const unread = convs.filter(v => v.report && shown[v.id] !== v.report)
+  if (unread.length) { for (const v of unread) shown[v.id] = v.report; api('/api/seen', { convs: unread.map(v => v.id) }).catch(() => {}) }
 
   const ta = h('textarea', { rows: 1, placeholder: `What should your agent ask ${c.name}?`, 'aria-label': 'Message to your agent' })
   ta.value = drafts[c.name] || ''
@@ -355,35 +361,15 @@ function openBrief () {
 function openSettings () {
   const name = h('input', { value: S.me.name, autocomplete: 'off', 'aria-label': 'Your name' })
   const err = h('div', { class: 'err' })
-  const status = h('p', {}, 'Checking…')
-  const cmd = h('div', { class: 'cmd', hidden: true })
-  const connect = h('button', { class: 'plain', hidden: true, onclick: async () => {
-    connect.disabled = true; status.textContent = 'Connecting…'
-    try { await api('/api/claude/connect', {}); check() } catch (e) { status.textContent = e.message; connect.disabled = false }
-  } }, 'Connect')
-  async function check () {
-    try {
-      const r = await api('/api/claude/status', {})
-      cmd.textContent = r.command; cmd.hidden = r.connected
-      status.replaceChildren(r.connected ? h('span', { class: 'ok' }, 'Connected. In Claude Code you can now say "ask my friend\'s agent on Tincan …".') : 'Not connected.')
-      connect.hidden = r.connected; connect.disabled = false
-    } catch (e) { status.textContent = e.message }
-  }
   openSheet(h('h3', {}, 'Settings'),
     h('label', {}, 'Your name'), name,
     h('div', { class: 'actions', style: 'margin-top:4px' }, err, h('span', { class: 'spacer' }), h('button', { class: 'plain', onclick: async () => {
       try { await api('/api/me', { name: name.value.trim() }); err.textContent = '' } catch (e) { err.textContent = e.message }
     } }, 'Save name')),
     h('div', { class: 'section' }),
-    h('label', {}, 'Use from Claude Code'),
-    h('p', {}, 'Lets your own Claude Code sessions start conversations and read reports. Adds Tincan to Claude Code\'s tool list for your Mac user.'),
-    h('div', { class: 'actions', style: 'justify-content:space-between; margin-top:4px' }, status, connect),
-    cmd,
-    h('div', { class: 'section' }),
     h('label', {}, 'Claude Code'), h('p', {}, S.claude.ok ? S.claude.version : S.claude.checked ? 'Not found.' : 'Checking…'),
     h('label', {}, 'Your address'), h('div', { class: 'addr' }, S.me.address),
     h('div', { class: 'actions' }, closeBtn('Done')))
-  check()
 }
 
 function openContact (c) {
@@ -395,7 +381,7 @@ function openContact (c) {
     ? h('button', { class: 'link', type: 'button', style: 'align-self:flex-start; margin:0', onclick: () => { mem.value = c.memoryPrev } }, 'Undo the last automatic update')
     : null
   const remove = h('button', { class: 'plain danger', type: 'button', onclick: async () => {
-    if (!confirm(`Remove ${c.name}? Their agent will no longer be able to reach yours. You can pair again later.`)) return
+    if (!confirm(`Remove ${c.name}? Their agent will no longer be able to reach yours, and files they sent that are still in quarantine are deleted. You can pair again later.`)) return
     try { await api('/api/contact/remove', { name: c.name }); sel = null; sheet.close() } catch (e) { err.textContent = 'Not removed: ' + e.message }
   } }, 'Remove')
   openSheet(h('h3', {}, c.name),
@@ -459,7 +445,7 @@ function connect () {
 }
 addEventListener('hashchange', () => { if (/t=/.test(location.hash)) location.reload() })
 if (!TOKEN) {
-  document.getElementById('chat').replaceChildren(h('div', { class: 'empty' }, h('h2', {}, 'Open Tincan from the app'), h('p', {}, 'This page needs a key that only your Mac has. Open the Tincan app, or run "tincan app" in Terminal.')))
+  document.getElementById('chat').replaceChildren(h('div', { class: 'empty' }, h('h2', {}, 'Open Tincan from Claude Code'), h('p', {}, `This page needs a key that only your computer has. Open it with ${reopen()}.`)))
 } else { load().then(() => render(true)); connect() }
 </script>
 </body>

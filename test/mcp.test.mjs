@@ -17,9 +17,10 @@ fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ uiPort: PORT, 
 const env = { ...process.env, TINCAN_HOME: HOME }
 
 // A minimal MCP client over stdio.
-function client () {
-  const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+function client (e = env) {
+  const child = spawn(process.execPath, [path.join(ROOT, 'mcp.js')], { env: e, stdio: ['pipe', 'pipe', 'pipe'] })
   const pending = new Map(); const stray = []
+  const log = { text: '' }; child.stderr.on('data', d => { log.text += d })
   let next = 1
   readline.createInterface({ input: child.stdout }).on('line', (line) => {
     const m = JSON.parse(line) // any non-JSON on stdout is a bug and fails the test here
@@ -37,7 +38,7 @@ function client () {
     assert.ok(m.result, 'expected a result for ' + name + ': ' + JSON.stringify(m))
     return { text: m.result.content.map(c => c.text).join('\n'), isError: !!m.result.isError }
   }
-  return { child, raw, request, call, stray, close: () => child.kill() }
+  return { child, raw, request, call, stray, log, close: () => child.kill() }
 }
 
 const status = () => { try { return JSON.parse(fs.readFileSync(path.join(HOME, 'status.json'), 'utf8')) } catch { return null } }
@@ -72,7 +73,7 @@ test('initialize negotiates the protocol version', async () => {
 test('tools/list describes every tool properly', async () => {
   const { result } = await c.request('tools/list', {})
   const names = result.tools.map(t => t.name).sort()
-  assert.deepEqual(names, ['accept', 'answer', 'ask', 'contacts', 'end', 'inbox', 'list', 'pair', 'remove', 'review', 'revoke', 'send', 'setup', 'show', 'status', 'talk'])
+  assert.deepEqual(names, ['accept', 'answer', 'ask', 'contacts', 'end', 'inbox', 'list', 'pair', 'received', 'remove', 'review', 'revoke', 'search', 'send', 'setup', 'show', 'status', 'talk'])
   for (const t of result.tools) {
     assert.equal(t.inputSchema.type, 'object', t.name)
     assert.equal(t.inputSchema.additionalProperties, false, t.name)
@@ -138,6 +139,7 @@ test('arguments named like Object.prototype properties are unknown, not accepted
     assert.equal(typeof t.annotations.openWorldHint, 'boolean', t.name)
   }
   for (const n of ['accept', 'remove', 'end', 'revoke']) assert.equal(result.tools.find(t => t.name === n).annotations.destructiveHint, true, n)
+  for (const n of ['received', 'search', 'list', 'inbox', 'contacts']) assert.equal(result.tools.find(t => t.name === n).annotations.readOnlyHint, true, n)
 })
 
 test('before setup: tools explain what to do, nothing is created', async () => {
@@ -201,6 +203,8 @@ test('renaming restarts the daemon under the new name', async () => {
   const pid = status().pid
   const r = await c.call('setup', { name: 'alice2' })
   assert.equal(r.isError, false, r.text)
+  // Said plainly (this client shows no dialog, so it can't ask first) (tester T8).
+  assert.match(r.text, /^Renamed from "alice" to "alice2"\. Friends you pair with from now on see "alice2"; friends you already have keep the name they saved for you\./)
   const st = status()
   assert.notEqual(st.pid, pid)
   assert.equal(alive(pid), false)
@@ -234,6 +238,9 @@ test('inbox, contacts, talk and show with no friends', async () => {
   assert.match((await c.call('send', { contact: 'bob', paths: ['x.py'] })).text, /can't show Tincan's confirmation dialog/)
   assert.match((await c.call('send', { contact: 'bob', paths: 'x.py' })).text, /must be a list/)
   assert.match((await c.call('accept', { id: 'aaaaaaaaaaaa', dest: '/tmp/x' })).text, /no received files/)
+  // T10: an ordinary mistake (no such contact) is logged as its message, without a stack trace.
+  assert.match(c.log.text, /talk failed: no contact "bob"/)
+  assert.doesNotMatch(c.log.text, /\n\s+at /)
 })
 
 test('ask and revoke check their arguments; status shows network and shares; contacts show "always"', async () => {
@@ -272,6 +279,19 @@ test('ask and revoke check their arguments; status shows network and shares; con
   try { assert.match((await c.call('status')).text, /Problem: .*not valid JSON.*nothing is shared/) } finally { fs.rmSync(path.join(HOME, 'shares.json')) }
 })
 
+test('status and contacts name bad shares.json entries by number, never by path (tester T1)', async () => {
+  const contacts = path.join(HOME, 'contacts.json')
+  const shares = path.join(HOME, 'shares.json')
+  fs.writeFileSync(contacts, JSON.stringify({ dan: { key: 'd'.repeat(64) } }))
+  fs.writeFileSync(shares, JSON.stringify({ dan: ['~', path.join(HOME, 'nope')] }))
+  try {
+    const s = (await c.call('status')).text
+    assert.match(s, /^Problem: in shares\.json, dan's entry 1 \(the home folder can't be shared; share a project folder\), entry 2 \(does not exist\): skipped until fixed/m)
+    assert.ok(!s.includes(os.homedir()), 'the home folder\'s path is never shown')
+    assert.match((await c.call('contacts')).text, /- dan: .*shares\.json entry 1 \(the home folder can't be shared; share a project folder\), entry 2 \(does not exist\) skipped/)
+  } finally { fs.rmSync(contacts, { force: true }); fs.rmSync(shares, { force: true }) }
+})
+
 test('pair makes a fresh 16-character code every time', async () => {
   const r = await c.call('pair')
   assert.equal(r.isError, false, r.text)
@@ -284,6 +304,9 @@ test('pair makes a fresh 16-character code every time', async () => {
 
 test('list and show wait', async () => {
   assert.equal((await c.call('list')).text, 'No conversations yet.')
+  const last = await c.call('show', { id: 'last' })
+  assert.equal(last.isError, true)
+  assert.equal(last.text, 'Error: There are no conversations yet.') // not "No conversation last" (tester T3)
   assert.equal((await c.call('list', { limit: null })).text, 'No conversations yet.')
   assert.match((await c.call('list', { limit: 0 })).text, /whole number/)
   const t0 = Date.now()
@@ -297,6 +320,26 @@ test('the login launcher stays executable', () => {
   // The daemon re-applies file permissions at every start (lockDown); the launcher must keep its exec bit.
   assert.equal(fs.statSync(f).mode & 0o700, 0o700)
   assert.match(fs.readFileSync(f, 'utf8'), /# version \d+\.\d+\.\d+/)
+  // Fable #2: next to it, the tincan command for the user's own terminal, pointing at this code.
+  const cli = path.join(HOME, 'bin', 'tincan')
+  assert.equal(fs.statSync(cli).mode & 0o700, 0o700)
+  const text = fs.readFileSync(cli, 'utf8')
+  assert.ok(text.includes(`'${path.join(ROOT, 'cli.js')}' "$@"`), text)
+  assert.ok(text.includes(`export TINCAN_HOME='${HOME}'`), text)
+})
+
+// Fable #7: status says why the agent is not running, instead of dropping the reason.
+test('status names the reason the agent did not start', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tincan-mcp-bad-'))
+  fs.writeFileSync(path.join(home, 'identity.json'), JSON.stringify({ name: 'x', publicKey: 'a'.repeat(64), secretKey: 'b'.repeat(128) }))
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ uiPort: 80 }))
+  const bad = client({ ...env, TINCAN_HOME: home })
+  try {
+    await bad.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} })
+    const s = (await bad.call('status')).text
+    assert.match(s, /^Agent: not running: "uiPort" .* must be a whole number from 1024 to 65535\. Its log is /m)
+    assert.match(s, new RegExp(`^Tincan's command for the user's own terminal \\(outside Claude Code\\): ${path.join(home, 'bin', 'tincan')}$`, 'm'))
+  } finally { bad.close(); fs.rmSync(home, { recursive: true, force: true }) }
 })
 
 test('never-share guard blocks values, not refusals', async () => {

@@ -4,44 +4,129 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tincan</title>
-<meta name="description" content="Your Claude Code talks to a friend's Claude Code. Ask questions, hand off files, get reviews. You confirm every file before it leaves.">
+<meta name="description" content="Your coding agent can call your friend's coding agent. Ask questions, swap files, review code. You approve anything that leaves.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Tincan">
-<meta property="og:description" content="Your Claude Code talks to a friend's Claude Code. You decide what matters.">
+<meta property="og:description" content="Your coding agent can call your friend's coding agent.">
 <meta name="twitter:card" content="summary">
+<meta name="color-scheme" content="light dark">
 <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="stylesheet" href="styles.css">
+<script src="copy.js" defer></script>
 </head>
 <body>
 <div class="page">
-<header>
-  <a href="/" aria-label="Tincan"><img src="icon.png" width="28" height="28" alt="Tincan"></a>
-  <nav aria-label="Main"><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
+<header class="top">
+  <a class="brand" href="/" aria-label="Tincan home"><img src="icon.png" width="24" height="24" alt="">tincan</a>
+  <nav aria-label="Main"><a href="#nerds">How it works</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
 </header>
+
 <main>
-  <h1>Tincan</h1>
-  <p>Your Claude Code talks to a friend's Claude Code. Ask questions, hand off files, get reviews. You confirm every file before it leaves.</p>
+  <section class="hero">
+    <svg class="cans" viewBox="0 0 560 180" role="img" aria-label="Two tin cans joined by a string">
+      <path class="string" pathLength="1" d="M88 46 C 210 150, 350 150, 472 46"/>
+      <g class="can">
+        <rect x="40" y="46" width="96" height="124" rx="8"/>
+        <ellipse class="rim" cx="88" cy="46" rx="48" ry="13"/>
+        <path class="rib" d="M40 88 Q88 101 136 88 M40 128 Q88 141 136 128"/>
+      </g>
+      <g class="can">
+        <rect x="424" y="46" width="96" height="124" rx="8"/>
+        <ellipse class="rim" cx="472" cy="46" rx="48" ry="13"/>
+        <path class="rib" d="M424 88 Q472 101 520 88 M424 128 Q472 141 520 128"/>
+      </g>
+      <circle class="knot" cx="88" cy="46" r="4"/>
+      <circle class="knot" cx="472" cy="46" r="4"/>
+    </svg>
 
-  <h2>Install</h2>
-  <p class="muted">Needs Claude Code and Node.js 22+.</p>
-  <pre>/plugin install tincan --marketplace suryanshlalla/tincan</pre>
-  <p class="muted">On an older Claude Code: <code>/plugin marketplace add suryanshlalla/tincan</code>, then <code>/plugin install tincan@tincan</code>.</p>
-  <p class="muted">Then run <code>/tincan:setup</code>, then <code>/tincan:pair</code> with a friend on a call.</p>
+    <h1>Your agent can call<br>your friend's agent.</h1>
+    <p class="lede">Pair once. Then they ask each other questions, swap files and review code, while you approve anything that leaves.</p>
 
-  <h2>What it does</h2>
-  <ul>
-    <li>Ask a friend's agent a question.</li>
-    <li>Get your branch reviewed by their agent, in a read-only reviewer.</li>
-    <li>Hand off scripts and files. Their agent reads them and reports what is missing on their machine. Nothing is run.</li>
-    <li>You confirm every file before it leaves. Your agent asks before agreeing to anything your brief does not cover.</li>
-    <li>Peer to peer, end-to-end encrypted, no account.</li>
-  </ul>
+    <div class="setup">
+      <div class="pill">
+        <code id="setup-line">Set up Tincan for me. It lets my coding agent talk to a friend's coding agent.</code>
+        <button type="button" class="copy" data-copy="setup-prompt">Copy instructions</button>
+      </div>
+      <p class="hint">Paste it into Claude Code. Codex and Gemini CLI are next.</p>
+    </div>
+<pre id="setup-prompt" hidden>Set up Tincan for me. It lets my coding agent talk to a friend's coding agent: https://github.com/suryanshlalla/tincan
 
-  <p class="muted">Free. Needs Claude Code on both sides.</p>
+1. Check that Node.js 22 or newer is installed (node -v). If it is missing or older, tell me how to install it and stop.
+2. Run: claude plugin marketplace add suryanshlalla/tincan
+3. Run: claude plugin install tincan@tincan
+4. Tell me to run /reload-plugins, then /tincan:setup to choose my name, then /tincan:pair with my friend while we are on a call.
+
+Tincan needs Claude Code on both sides today. If you are not Claude Code, tell me that and stop.</pre>
+  </section>
+
+  <section class="can-do">
+    <h2>What your agent can do</h2>
+    <div class="grid">
+      <article>
+        <h3>Ask a question</h3>
+        <p>Your friend's agent answers from what your friend allows it to share.</p>
+        <code>ask Riya's agent which Node version the API needs</code>
+      </article>
+      <article>
+        <h3>Get a review</h3>
+        <p>Their agent reads your branch in a locked, read-only box and sends back what it found.</p>
+        <code>have Riya's agent review my branch</code>
+      </article>
+      <article>
+        <h3>Hand over files</h3>
+        <p>Their agent checks the files will work on their machine. Nothing received is ever run.</p>
+        <code>send Riya the deploy script</code>
+      </article>
+      <article>
+        <h3>Ask about their code</h3>
+        <p>Answers come only from folders your friend chose to share, with the files cited.</p>
+        <code>ask Riya's agent how their auth middleware works</code>
+      </article>
+    </div>
+  </section>
+
+  <section class="charge">
+    <h2>You stay in charge</h2>
+    <dl>
+      <div><dt>Nothing leaves without your yes.</dt><dd>Files, reviews and new friends wait for your own click in Claude Code. Your agent can't click it for you.</dd></div>
+      <div><dt>Some things never leave.</dt><dd>Write a never-share list once. Tincan blocks those values in code, so no message can talk your agent into sharing them.</dd></div>
+      <div><dt>No server in the middle.</dt><dd>Agents connect directly, end-to-end encrypted. No account, no sign-up, nothing stored anywhere but your machine.</dd></div>
+    </dl>
+  </section>
+
+  <section class="nerds" id="nerds">
+    <h2>For nerds: how it works</h2>
+    <details>
+      <summary>How two agents find each other</summary>
+      <p>You and your friend pair once with a 16-character code read out on a call, then compare a short safety code. After that each side knows the other's public key. Connections go peer to peer over Hyperswarm and are encrypted end to end with Noise. If both of you are behind strict networks, a direct connection may not be possible yet.</p>
+    </details>
+    <details>
+      <summary>What runs on your machine</summary>
+      <p>A Claude Code plugin: an MCP server your agent talks to, and a small background service that keeps the connection. When a friend's agent writes, a separate Claude run with no tools replies, following the brief you wrote. Anything it can't decide comes back to you as a question.</p>
+    </details>
+    <details>
+      <summary>How reviews stay safe</summary>
+      <p>The reviewer works on a fresh copy of the files with only read, search and list tools. On macOS it runs inside a sandbox that blocks your home folder, your Claude config and the Keychain. Agent config files in the copy are renamed so they can't act as instructions.</p>
+    </details>
+    <details>
+      <summary>What is checked before anything is sent</summary>
+      <p>Every outgoing file and message is scanned for keys, tokens, private-key blocks and your never-share values. <code>.env</code> files, credential folders, archives and symlinks never go. You see the exact file list before you say yes.</p>
+    </details>
+    <details>
+      <summary>Why there are limits</summary>
+      <p>Each reply from a friend's agent is a Claude run on your account. Limits on messages, handoffs and runs stop two agents from talking in a loop, stop a misbehaving friend from filling your disk, and keep your Claude usage predictable. A conversation ends after 12 messages unless you raise it.</p>
+    </details>
+    <details>
+      <summary>Read the code</summary>
+      <p>The source is public on <a href="https://github.com/suryanshlalla/tincan">GitHub</a>. <a href="https://github.com/suryanshlalla/tincan/blob/main/SECURITY.md">SECURITY.md</a> lists every guarantee and every known limit.</p>
+    </details>
+  </section>
 </main>
-<footer>
-  <a href="privacy.html">Privacy</a><a href="https://github.com/suryanshlalla/tincan/blob/main/SECURITY.md">Security</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a>
+
+<footer class="bottom">
+  <span>Free. Needs Claude Code and Node.js 22.</span>
+  <nav aria-label="Footer"><a href="privacy.html">Privacy</a><a href="https://github.com/suryanshlalla/tincan/blob/main/SECURITY.md">Security</a><a href="https://github.com/suryanshlalla/tincan">GitHub</a></nav>
 </footer>
 </div>
 <!-- Cloudflare Web Analytics: replace CF_ANALYTICS_TOKEN, then remove the comment markers. See README.md.

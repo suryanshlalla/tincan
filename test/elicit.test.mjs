@@ -155,6 +155,16 @@ test('pair start: a "no" in the dialog makes no code; without dialogs a code can
   checkDialogs(c.asked)
 })
 
+test('setup under a new name asks first: a "no" keeps the name (tester T8)', async () => {
+  const c = await client(DIALOG, () => ({ action: 'decline' }))
+  const r = await c.call('setup', { name: 'zed' })
+  assert.match(r.text, /^Not renamed: you are still "amy" in Tincan\./)
+  assert.equal(S.loadIdentity().name, 'amy')
+  assert.equal(c.asked.length, 1)
+  assert.match(c.asked[0].message, /^Rename yourself in Tincan from amy to zed\? Friends you pair with from now on see the new name/)
+  checkDialogs(c.asked)
+})
+
 test('answer "always": needs the dialog; yes and no pass through without one', async () => {
   const none = await client({})
   const id = consentConv()
@@ -189,6 +199,9 @@ test('accept: a dialog always asks; without one, only a new folder outside a git
   const a = received()
   const r = await none.call('accept', { id: a.id, dest: 'incoming' }) // relative to the project, which is a git work tree
   assert.match(r.text, /inside a git project.*Nothing was moved/)
+  // Fable #3, #2: the suggested folder does not say "tincan" (the guard would refuse commands on it), and the command named is one the user can run in their own terminal.
+  assert.match(r.text, /for example ~\/Downloads\/from-friends\b/)
+  assert.ok(r.text.endsWith(`${path.join(HOME, 'bin', 'tincan')} accept ${a.id} <folder>`), r.text)
   assert.ok(fs.existsSync(path.join(a.dir, 'b.js')))
   const out = await none.call('accept', { id: a.id, dest: plain })
   assert.match(out.text, /Moved 2 file\(s\)/)
@@ -204,12 +217,12 @@ test('accept: a dialog always asks; without one, only a new folder outside a git
     // Outside a git project, without overwrite, the dialog still asks (red team R4).
     assert.match((await c.call('accept', { id: b.id, dest: path.join(plain, 'other') })).text, /Nothing was moved/)
     assert.ok(!fs.existsSync(path.join(plain, 'other')))
-    assert.match(c.asked[1].message, /sent into a new folder\?/)
+    assert.match(c.asked[1].message, /^Move 2 file\(s\) .* sent out of quarantine into a new folder\?/)
     assert.doesNotMatch(c.asked[1].message, /git project/)
   }
   const ow = await client(DIALOG, () => ({ action: 'decline' }))
   await ow.call('accept', { id: b.id, dest: plain, overwrite: true })
-  assert.match(ow.asked[0].message, /sent into this folder, replacing files there with the same names\?/)
+  assert.match(ow.asked[0].message, /sent out of quarantine into this folder, replacing files there with the same names\?/)
   const c = await client(DIALOG, yes)
   const ok = await c.call('accept', { id: b.id, dest: 'incoming' })
   assert.match(ok.text, /Moved 2 file\(s\)/)
@@ -240,7 +253,7 @@ test('send: the dialog sends or stops it; without one, nothing is sent and no co
   assert.ok(bad.isError)
   assert.match(bad.text, /unknown argument "confirm"/)
   c.onAsk = yes
-  assert.match((await c.call('send', args)).text, /Sent to ben's agent/)
+  assert.match((await c.call('send', args)).text, /^Requested: Tincan hands the files to ben's agent/)
   assert.deepEqual(requests().map(q => q.type), ['handoff'])
   assert.match(c.asked[0].message, new RegExp(`Send 1 file\\(s\\) \\(1 KB\\) for a check to the agent of ben \\(safety code ${BEN_SAFETY}\\)\\?`))
   assert.ok(!c.asked.some(p => p.message.includes('please check')), 'the note itself is not in the dialog')
@@ -260,7 +273,8 @@ test('send: the dialog sends or stops it; without one, nothing is sent and no co
   const none = await client({})
   for (let i = 0; i < 2; i++) {
     const r = await none.call('send', args)
-    assert.match(r.text, /Sending files needs the user's own confirmation.*Nothing was done.*tincan send <name> <files\.\.\.> in their own terminal/)
+    assert.match(r.text, /Sending files needs the user's own confirmation.*Nothing was done.*in their own terminal, outside Claude Code: /)
+    assert.ok(r.text.endsWith(`${path.join(HOME, 'bin', 'tincan')} send <name> <files...>`), r.text) // Fable #2: a command the user can run
     assert.doesNotMatch(r.text, CODE_RE)
     assert.doesNotMatch(r.text, /a\.js/, 'no preview for the agent to pass on')
   }
@@ -293,7 +307,7 @@ test('remove: the dialog removes or keeps; without one, the user does it themsel
   assert.match((await c.call('remove', { contact: 'ben' })).text, /ben was not removed/)
   assert.equal(requests().length, 0)
   c.onAsk = yes
-  assert.match((await c.call('remove', { contact: 'ben' })).text, /Removed ben/)
+  assert.match((await c.call('remove', { contact: 'ben' })).text, /^Requested: Tincan removes ben/)
   assert.deepEqual(requests().map(q => [q.type, q.name]), [['remove', 'ben']])
   // The dialog names the friend with the safety code of their address, not just a name.
   assert.match(c.asked[0].message, new RegExp(`^Remove ben \\(safety code ${BEN_SAFETY}\\)`))
@@ -392,7 +406,7 @@ test('a dialog nobody answers times out as a no: nothing done, no confirm code (
   for (const [r, re] of checks) {
     assert.match(r.text, re)
     assert.doesNotMatch(r.text, CODE_RE)
-    assert.doesNotMatch(r.text, /Sent to|Removed|Pairing code:|Paired|Moved/)
+    assert.doesNotMatch(r.text, /Requested|Pairing code:|Paired|Moved/)
   }
   assert.ok(c.asked.length >= 6, 'each one asked')
   assert.ok(Date.now() - t0 < 20000)
@@ -427,7 +441,7 @@ test('review of a quarantined repo-shaped folder: refused before any dialog, and
     const c = await client(caps, yes)
     const r = await c.call('review', { contact: 'ben', repo: q })
     assert.equal(c.asked.length, 0, 'no dialog')
-    assert.doesNotMatch(r.text, /Sent to/)
+    assert.doesNotMatch(r.text, /Requested/)
     assert.equal(fs.existsSync(marker), false, 'the friend\'s command never ran')
   }
   assert.equal(requests().length, 0)

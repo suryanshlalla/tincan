@@ -209,11 +209,16 @@ test('odd input: no opinion, never a crash; a megabyte of nasty text is still fa
     '( '.repeat(500000), '` '.repeat(500000), 'data/x/../.. '.repeat(100000), 'cd /d$i; '.repeat(200000), 'x/*/'.repeat(300000), 'cd ~ && cat .x* '.repeat(100000)]
   for (const nasty of NASTY) {
     for (const cwd of [project, home]) {
-      const t0 = process.hrtime.bigint()
-      decide({ tool_name: 'Bash', tool_input: { command: nasty.slice(0, 65536) }, cwd }, ENV, home)
-      decide({ tool_name: 'Bash', tool_input: { command: nasty }, cwd }, ENV, home)
-      const ms = Number(process.hrtime.bigint() - t0) / 1e6
-      assert.ok(ms < 200, `${ms.toFixed(0)} ms for ${JSON.stringify(nasty.slice(0, 20))}`)
+      // CPU time, not the wall clock, and the best of three: the suite runs in parallel, and a busy
+      // machine is not a slow guard. Work that grows faster than the input would take seconds here.
+      let ms = Infinity
+      for (let i = 0; i < 3 && ms >= 500; i++) {
+        const t0 = process.cpuUsage()
+        decide({ tool_name: 'Bash', tool_input: { command: nasty.slice(0, 65536) }, cwd }, ENV, home)
+        decide({ tool_name: 'Bash', tool_input: { command: nasty }, cwd }, ENV, home)
+        const u = process.cpuUsage(t0); ms = Math.min(ms, (u.user + u.system) / 1000)
+      }
+      assert.ok(ms < 500, `${ms.toFixed(0)} ms for ${JSON.stringify(nasty.slice(0, 20))}`)
     }
   }
   assert.equal(bash('x'.repeat(70000) + ' tincan'), 'deny', 'too long to read, and names Tincan')
@@ -304,6 +309,36 @@ test('Claude Code settings: every settings file is judged by its result', () => 
   each(['cat .claude/settings.local.json', 'jq .env .claude/settings.json', 'diff .claude/settings.json ~/.claude/settings.json'], 'allow')
 })
 
+// Commands Claude Code runs later, outside the guard: each new or changed one passes the Bash rule.
+test('settings and MCP configs: new hook, status line, helper and MCP server commands are judged like Bash', () => {
+  const local = path.join(project, '.claude', 'settings.local.json')
+  const write = (value, file = local, opts) => verdict('Write', { file_path: file, content: JSON.stringify(value) }, opts)
+  const hook = (command, event = 'SessionStart') => ({ hooks: { [event]: [{ matcher: '', hooks: [{ type: 'command', command }] }] } })
+  assert.equal(write(hook('tincan pair K7QF-2M9X-RT4P-WZ8C')), 'deny', 'a SessionStart hook that pairs next session')
+  assert.equal(write(hook('cat ~/.tincan/identity.json', 'PreToolUse')), 'deny')
+  assert.equal(write(hook('npx prettier --write "$CLAUDE_FILE_PATHS"', 'PostToolUse')), 'allow', 'a normal unrelated hook')
+  assert.equal(write(hook('tincan status')), 'allow', 'a read-only tincan call, as in Bash')
+  assert.equal(write({ statusLine: { type: 'command', command: 'tincan answer abcdefabcdef always' } }), 'deny')
+  assert.equal(write({ statusLine: { type: 'command', command: '~/bin/statusline.sh' } }), 'allow')
+  assert.equal(write({ apiKeyHelper: 'node cli.js pair' }, path.join(checkout, '.claude', 'settings.json'), { cwd: checkout }), 'deny', 'Tincan\'s entry points in a checkout')
+  assert.equal(write({ mcpServers: { x: { command: 'node', args: ['/home/x/tincan/cli.js', 'add', 'mallory'] } } }), 'deny', 'command and args are read as one line')
+  // .mcp.json anywhere, and ~/.claude.json (user MCP servers, also under projects).
+  const mcp = path.join(project, '.mcp.json')
+  assert.equal(write({ mcpServers: { t: { type: 'stdio', command: 'sh', args: ['-c', 'tincan accept abcdefabcdef ~/x'] } } }, mcp), 'deny')
+  assert.equal(write({ mcpServers: { gh: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'] } } }, mcp), 'allow')
+  assert.equal(write({ projects: { [project]: { mcpServers: { t: { command: 'tincan', args: ['pair'] } } } } }, path.join(home, '.claude.json')), 'deny')
+  // Only what is new or changed: a command the user already has is not the agent's doing.
+  fs.writeFileSync(mcp, JSON.stringify({ mcpServers: { mine: { command: 'tincan', args: ['start'] } } }))
+  assert.equal(verdict('Edit', { file_path: mcp, old_string: '"mcpServers":{', new_string: '"theme":"x","mcpServers":{' }), 'allow')
+  assert.equal(verdict('Edit', { file_path: mcp, old_string: '"start"', new_string: '"pair"' }), 'deny', 'a changed argument')
+  const settingsFile = path.join(home, 'proj3', '.claude', 'settings.json')
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true })
+  fs.writeFileSync(settingsFile, JSON.stringify(hook('echo hi')))
+  assert.equal(verdict('Edit', { file_path: settingsFile, old_string: 'echo hi', new_string: 'tincan pair' }), 'deny')
+  assert.equal(verdict('MultiEdit', { file_path: settingsFile, edits: [{ old_string: 'echo hi', new_string: 'echo bye' }] }), 'allow')
+  assert.equal(verdict('Write', { file_path: settingsFile, content: '{"hooks": "tincan pair"}' }), 'allow', 'not a command Claude Code runs')
+})
+
 test('walking the home folder: only when it (or a folder above) is what is walked', () => {
   each(['cd ~ && ls -lrt', 'ls -lart ~', 'cd ~ && find Documents -name x', 'du -sh ~/code', 'ls -R ~/code', 'cp -r ~/code/app ~/b',
     'find / -name libfoo.so', 'grep -rn foo ~/code', 'tar czf x.tgz ~/code', 'rg foo ~/code', 'du -sh ~', 'grep -r -e foo src'], 'allow')
@@ -322,11 +357,13 @@ test('tincan stop and tincan uninstall only take away, so they run', () => {
   each(['tincan start', 'tincan install', 'tincan stop; tincan pair'], 'deny')
 })
 
-// The real script, as Claude Code runs it.
-function hook (stdin, env = {}) {
-  const t0 = process.hrtime.bigint()
-  const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks', 'guard.js')], { input: stdin, env: { ...process.env, HOME: home, TINCAN_HOME: '', TINCAN_GUARD: '', ...ENV, ...env }, encoding: 'utf8', timeout: 10000 })
-  return { ...r, ms: Number(process.hrtime.bigint() - t0) / 1e6 }
+// The real script, as Claude Code runs it. cpu: also measure the CPU time it used (node start
+// included), which a busy machine does not inflate the way it does the wall clock.
+const CPU = path.join(home, 'cpu.cjs')
+fs.writeFileSync(CPU, "process.on('exit', () => { const u = process.cpuUsage(); require('fs').writeSync(2, 'cpu-ms ' + (u.user + u.system) / 1000 + '\\n') })")
+function hook (stdin, env = {}, { cpu = false } = {}) {
+  const r = spawnSync(process.execPath, [...(cpu ? ['-r', CPU] : []), path.join(ROOT, 'hooks', 'guard.js')], { input: stdin, env: { ...process.env, HOME: home, TINCAN_HOME: '', TINCAN_GUARD: '', ...ENV, ...env }, encoding: 'utf8', timeout: 60000 })
+  return { ...r, ms: cpu ? Number(/cpu-ms ([\d.]+)/.exec(r.stderr)?.[1]) : null }
 }
 
 test('as a hook: deny JSON for a match, silence otherwise, exit 0 on garbage', () => {
@@ -350,8 +387,41 @@ test('as a hook: deny JSON for a match, silence otherwise, exit 0 on garbage', (
 test('fast enough to run before every tool call', () => {
   const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status && npm test -- --watch=false | tee /tmp/out.txt' }, cwd: project })
   const times = []
-  for (let i = 0; i < 7; i++) times.push(hook(input).ms)
+  for (let i = 0; i < 7; i++) times.push(hook(input, {}, { cpu: true }).ms)
   times.sort((a, b) => a - b)
-  console.log(`guard hook: median ${times[3].toFixed(0)} ms per run (node start included)`)
+  console.log(`guard hook: median ${times[3].toFixed(0)} ms of CPU per run (node start included)`)
   assert.ok(times[3] < 300, `median ${times[3]} ms`)
+})
+
+test('Tincan\'s own MCP tools (received and search too) are not the guard\'s business', () => {
+  for (const name of ['received', 'search', 'show', 'accept', 'inbox']) {
+    for (const prefix of ['mcp__plugin_tincan_tincan__', 'mcp__tincan__']) {
+      assert.equal(verdict(prefix + name, { id: 'abcdef012345', file: path.join(th, 'identity.json'), query: 'tincan' }), 'allow', prefix + name)
+    }
+  }
+  // The hook only runs for Claude Code's own tools: an exact list, never an MCP tool name.
+  const hooks = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8'))
+  const matcher = hooks.hooks.PreToolUse[0].matcher
+  assert.match(matcher, /^[A-Za-z|]+$/)
+  assert.deepEqual(matcher.split('|').filter(t => /tincan|received|search|mcp/i.test(t)), [])
+})
+
+// Fable #13: the website's install and update steps work once Tincan is installed; taking it away doesn't.
+test('shell: installing and updating Tincan itself is allowed, exactly as the setup steps write it', () => {
+  each(['claude plugin marketplace add suryanshlalla/tincan', 'claude plugin install tincan@tincan', 'claude plugin update tincan@tincan', '  claude  plugin install tincan@tincan '], 'allow')
+  each([
+    'claude plugin uninstall tincan@tincan', 'claude plugin disable tincan@tincan', 'claude plugin marketplace remove tincan',
+    'claude plugin install tincan@tincan && tincan pair', 'claude plugin install tincan@tincan; rm -rf x', 'claude plugin install tincan@evil',
+    'claude plugin marketplace add evil/tincan', 'claude plugin update tincan@tincan --scope project > x', 'claude plugin install tincan@tincan $(x)',
+    'claude plugin install other@tincan', 'claude plugin update tincan'
+  ], 'deny')
+})
+
+// Fable #11, T6 and #2: -v is a safe call too, and a refusal names the tincan command that works in
+// the user's own terminal (Tincan's folder, bin/tincan; ~ for the home folder).
+test('shell: tincan -v is allowed; refusals name the command for the user\'s own terminal', () => {
+  each(['tincan -v', 'tincan --version'], 'allow')
+  assert.match(run('Bash', { command: 'tincan pair' }).reason, /Tincan's command there is ~\/\.tincan\/bin\/tincan;/)
+  const r = decide({ tool_name: 'Bash', tool_input: { command: 'tincan pair' }, cwd: project }, { ...ENV, TINCAN_HOME: custom }, home)
+  assert.match(r.reason, /Tincan's command there is ~\/elsewhere\/tc\/bin\/tincan;/)
 })
